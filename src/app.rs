@@ -50,6 +50,9 @@ pub struct VibeApp {
     rebinding: Option<Rebind>,
     /// Hotkeys last sent to the hook thread.
     active_hotkeys: Hotkeys,
+    /// Whether the system lets us click and see hotkeys (macOS asks the user),
+    /// and when that was last checked.
+    access: (bool, Instant),
     /// Profile hotkeys last sent to the hook thread.
     active_profile_keys: Vec<Option<keys::Hotkey>>,
     /// The window is hidden to the tray.
@@ -58,7 +61,7 @@ pub struct VibeApp {
     /// minimized. Right after `show_window` it still reads as minimized for a
     /// frame or two, and hiding on the state alone would undo the show.
     was_minimized: bool,
-    /// Mirrors the Run registry value ("Start with Windows").
+    /// Mirrors the system setting ("Start with Windows" / "Open at login").
     autostart: bool,
     /// Frames left in which to re-hide a window started with `--tray`: eframe
     /// shows the window after painting its first frame whatever we asked for.
@@ -84,6 +87,9 @@ impl VibeApp {
     ) -> Self {
         t::install(&cc.egui_ctx);
         hooks::set_repaint_context(&cc.egui_ctx);
+        // The macOS menu bar icon belongs to the main thread, which this is.
+        #[cfg(target_os = "macos")]
+        tray::create();
         let settings = Settings::load();
         let recording = settings::last_recording_path()
             .and_then(|p| Recording::load(&p).ok())
@@ -103,6 +109,7 @@ impl VibeApp {
         }
         Self {
             active_hotkeys: settings.hotkeys,
+            access: (hooks::access_granted(), Instant::now()),
             active_profile_keys: Vec::new(),
             rebinding: None,
             hidden: start_hidden,
@@ -650,6 +657,33 @@ impl VibeApp {
             ],
             None,
         );
+        self.access_card(ui);
+    }
+
+    /// macOS: until the user allows VibeClicker under Accessibility it can't
+    /// click or see hotkeys. Explain that and link to the setting.
+    fn access_card(&mut self, ui: &mut Ui) {
+        if self.access.1.elapsed() > Duration::from_secs(1) {
+            self.access = (hooks::access_granted(), Instant::now());
+        }
+        if self.access.0 {
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        ui.add_space(12.0);
+        t::card(ui, &t::CARD_ACCENT, Some("One more step"), None, |ui| {
+            ui.label(
+                RichText::new(
+                    "To click for you and see your hotkeys, VibeClicker needs Accessibility                      access. Turn on VibeClicker under Privacy & Security → Accessibility.                      This card goes away once it's on.",
+                )
+                .font(t::regular(13.0))
+                .color(t::TEXT_SOFT),
+            );
+            ui.add_space(6.0);
+            if t::ghost_button(ui, "Open Accessibility settings").clicked() {
+                hooks::request_access();
+            }
+        });
     }
 
     fn footer(&mut self, ui: &mut Ui) {
@@ -1631,7 +1665,11 @@ impl VibeApp {
             t::switch_row(
                 ui,
                 &mut self.settings.minimize_to_tray,
-                "Minimize to the tray (notification area)",
+                if cfg!(target_os = "macos") {
+                    "Minimize to the menu bar"
+                } else {
+                    "Minimize to the tray (notification area)"
+                },
             );
             t::switch_row(
                 ui,
@@ -1639,23 +1677,15 @@ impl VibeApp {
                 "Show a status badge while running in the background",
             );
             let before = self.autostart;
-            t::switch_row(
-                ui,
-                &mut self.autostart,
-                "Start with Windows (hidden in the tray)",
-            );
+            t::switch_row(ui, &mut self.autostart, crate::autostart::SWITCH_LABEL);
             if self.autostart != before {
                 match crate::autostart::set(self.autostart) {
                     Ok(()) => {
-                        self.status = if self.autostart {
-                            "VibeClicker will start with Windows, in the tray".into()
-                        } else {
-                            "VibeClicker won't start with Windows".into()
-                        };
+                        self.status = crate::autostart::changed_message(self.autostart).into();
                     }
                     Err(e) => {
                         self.autostart = before;
-                        self.status = format!("Couldn't change start with Windows: {e}");
+                        self.status = format!("Couldn't change that setting: {e}");
                     }
                 }
             }
@@ -1958,7 +1988,11 @@ impl eframe::App for VibeApp {
         if self.settings.minimize_to_tray && just_minimized && !self.hidden {
             self.hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.status = "Running in the tray".into();
+            self.status = if cfg!(target_os = "macos") {
+                "Running in the menu bar".into()
+            } else {
+                "Running in the tray".into()
+            };
         }
 
         if self.offscreen && !self.hidden && !minimized {

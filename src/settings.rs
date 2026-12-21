@@ -1,4 +1,5 @@
-//! Settings and the last recording, kept in %APPDATA%\VibeClicker.
+//! Settings and the last recording, kept in %APPDATA%\VibeClicker on Windows
+//! and ~/Library/Application Support/VibeClicker on macOS.
 
 use crate::clicker::ClickerConfig;
 use crate::keys::{Hotkey, Hotkeys};
@@ -51,7 +52,11 @@ impl Default for Settings {
 pub const DEFAULT_PROFILE: &str = "Default";
 
 pub fn data_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("VibeClicker");
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("APPDATA")?);
+    #[cfg(not(windows))]
+    let base = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
+    let dir = base.join("VibeClicker");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }

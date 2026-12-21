@@ -1,8 +1,9 @@
-//! "Start with Windows": a value under the per-user Run key that launches the
+//! Windows, "Start with Windows": a value under the per-user Run key that launches the
 //! app hidden in the tray at sign-in. The registry value itself is the
 //! setting, so it stays right even if the user removes it elsewhere (for
 //! example in Task Manager's Startup apps).
 
+use super::TRAY_FLAG;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -17,9 +18,6 @@ const VALUE_NAME: PCWSTR = if cfg!(debug_assertions) {
 } else {
     w!("VibeClicker")
 };
-
-/// Command-line flag: start hidden in the tray.
-pub const TRAY_FLAG: &str = "--tray";
 
 /// The command the Run key should hold for this copy of the app.
 fn command() -> Option<String> {

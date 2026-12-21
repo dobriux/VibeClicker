@@ -1,11 +1,12 @@
-# Every push to main publishes a new release.
+# Every push to main publishes a new release, for Windows and macOS.
 #
 # Version = MAJOR.MINOR from Cargo.toml + this workflow's run number as PATCH,
 # e.g. Cargo.toml 0.1.0 and run #7 -> v0.1.7. To start a new minor/major line,
 # bump MAJOR.MINOR in Cargo.toml (the patch number there is ignored).
 #
-# The installed app checks the latest GitHub release and updates itself from the
-# VibeClicker.exe asset (verified against VibeClicker.exe.sha256).
+# The apps check the latest GitHub release and update themselves from
+# VibeClicker.exe / VibeClicker-Setup.exe (Windows) or VibeClicker-macOS.zip
+# (macOS), each verified against its .sha256 file.
 name: Release
 
 on:
@@ -27,13 +28,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: windows-latest
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          # Full history and tags, to write release notes since the last release.
-          fetch-depth: 0
+
+      - name: Work out version
+        id: version
+        run: |
+          base=$(grep -m1 -E '^version\s*=' Cargo.toml | sed -E 's/.*"([0-9]+)\.([0-9]+)\.[0-9]+".*/\1.\2/')
+          version="$base.${{ github.run_number }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -41,37 +57,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Work out version
-        id: version
+      - name: Set version
+        # Bake the version into the exe (CARGO_PKG_VERSION) so the updater compares correctly.
         shell: pwsh
-        run: |
-          $base = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+)\.(\d+)\.\d+"' | Select-Object -First 1).Matches[0]
-          $version = "$($base.Groups[1].Value).$($base.Groups[2].Value).${{ github.run_number }}"
-          # Bake the version into the exe (CARGO_PKG_VERSION) so the updater compares correctly.
-          (Get-Content Cargo.toml) -replace '^version\s*=\s*".*"', "version = `"$version`"" | Set-Content Cargo.toml
-          "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "Releasing v$version"
-
-      - name: Release notes
-        # One "## subject" section per commit since the previous release, with the
-        # commit body below it. The app shows these in its update banner.
-        shell: pwsh
-        run: |
-          $prev = git describe --tags --abbrev=0 2>$null
-          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
-          $sep = [char]0x1e
-          $log = (git log $range --no-merges --format="%s%n%b$sep") -join "`n"
-          $sections = foreach ($entry in $log -split $sep) {
-            $lines = @($entry.Trim() -split "`n" | Where-Object { $_ -notmatch "^(Co-Authored-By|Signed-off-by):" })
-            if ($lines.Count -eq 0 -or -not $lines[0].Trim()) { continue }
-            $body = ($lines | Select-Object -Skip 1) -join "`n"
-            "## $($lines[0].Trim())`n`n$($body.Trim())`n"
-          }
-          $notes = ($sections -join "`n").Trim()
-          if (-not $notes) { $notes = "Maintenance release." }
-          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
-          Get-Content release-notes.md
-          $global:LASTEXITCODE = 0
+        run: (Get-Content Cargo.toml) -replace '^version\s*=\s*".*"', "version = `"$env:VERSION`"" | Set-Content Cargo.toml
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -100,16 +89,88 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup --no-progress -y | Out-Null
           }
-          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceExe=$PWD\dist\VibeClicker.exe" "/DOutputDir=$PWD\dist" installer\vibeclicker.iss
+          & $iscc /Qp "/DAppVersion=$env:VERSION" "/DSourceExe=$PWD\dist\VibeClicker.exe" "/DOutputDir=$PWD\dist" installer\vibeclicker.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash dist/VibeClicker-Setup.exe -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path dist/VibeClicker-Setup.exe.sha256 -Value $hash -NoNewline -Encoding ascii
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set version
+        run: sed -i '' -E "1,/^version *=/ s/^version *= *\".*\"/version = \"$VERSION\"/" Cargo.toml
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build the app and disk image
+        run: bash tools/macos-bundle.sh "$VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  publish:
+    needs: [version, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history and tags, to write release notes since the last release.
+          fetch-depth: 0
+
+      - name: Release notes
+        # One "## subject" section per commit since the previous release, with the
+        # commit body below it. The app shows these in its update banner.
+        shell: pwsh
+        run: |
+          $prev = git describe --tags --abbrev=0 2>$null
+          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
+          $sep = [char]0x1e
+          $log = (git log $range --no-merges --format="%s%n%b$sep") -join "`n"
+          $sections = foreach ($entry in $log -split $sep) {
+            $lines = @($entry.Trim() -split "`n" | Where-Object { $_ -notmatch "^(Co-Authored-By|Signed-off-by):" })
+            if ($lines.Count -eq 0 -or -not $lines[0].Trim()) { continue }
+            $body = ($lines | Select-Object -Skip 1) -join "`n"
+            "## $($lines[0].Trim())`n`n$($body.Trim())`n"
+          }
+          $notes = ($sections -join "`n").Trim()
+          if (-not $notes) { $notes = "Maintenance release." }
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+          Get-Content release-notes.md
+          $global:LASTEXITCODE = 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.version.outputs.version }}
-          name: VibeClicker ${{ steps.version.outputs.version }}
+          tag_name: v${{ needs.version.outputs.version }}
+          name: VibeClicker ${{ needs.version.outputs.version }}
           target_commitish: ${{ github.sha }}
           make_latest: true
           body_path: release-notes.md
@@ -118,3 +179,7 @@ jobs:
             dist/VibeClicker-Setup.exe.sha256
             dist/VibeClicker.exe
             dist/VibeClicker.exe.sha256
+            dist/VibeClicker-macOS.dmg
+            dist/VibeClicker-macOS.dmg.sha256
+            dist/VibeClicker-macOS.zip
+            dist/VibeClicker-macOS.zip.sha256

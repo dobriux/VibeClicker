@@ -1,9 +1,10 @@
-//! Notification-area (tray) icon with a right-click menu.
+//! Windows: notification-area (tray) icon with a right-click menu.
 //!
 //! Lives on the input-hook thread, which already runs a Win32 message loop:
 //! a hidden window receives the tray callbacks and menu commands and forwards
 //! them to the UI as `HookEvent::Tray`.
 
+use super::TrayCommand;
 use crate::hooks::{HookEvent, emit};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -22,15 +23,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCWSTR, w};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrayCommand {
-    Show,
-    ToggleClicker,
-    ToggleRecord,
-    TogglePlay,
-    Quit,
-}
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second copy of the app (see `single.rs`): show the window.

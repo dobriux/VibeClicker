@@ -200,7 +200,7 @@ impl Hotkey {
         for (on, name) in [
             (self.ctrl, "Ctrl+"),
             (self.shift, "Shift+"),
-            (self.alt, "Alt+"),
+            (self.alt, ALT_LABEL),
         ] {
             if on {
                 s.push_str(name);
@@ -209,6 +209,119 @@ impl Hotkey {
         s.push_str(&key_name(self.vk));
         s
     }
+}
+
+/// What the Alt key is called on this platform.
+const ALT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Option+"
+} else {
+    "Alt+"
+};
+
+/// A macOS virtual key code (kVK_*, the physical key on a US layout) as the
+/// matching Windows virtual-key code, which is what hotkeys store everywhere.
+/// `None` for keys with no Windows equivalent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn vk_from_mac(code: u16) -> Option<u16> {
+    // Letters and digits by their kVK_ANSI_* codes.
+    const LETTERS: [(u16, u8); 36] = [
+        (0x00, b'A'),
+        (0x0B, b'B'),
+        (0x08, b'C'),
+        (0x02, b'D'),
+        (0x0E, b'E'),
+        (0x03, b'F'),
+        (0x05, b'G'),
+        (0x04, b'H'),
+        (0x22, b'I'),
+        (0x26, b'J'),
+        (0x28, b'K'),
+        (0x25, b'L'),
+        (0x2E, b'M'),
+        (0x2D, b'N'),
+        (0x1F, b'O'),
+        (0x23, b'P'),
+        (0x0C, b'Q'),
+        (0x0F, b'R'),
+        (0x01, b'S'),
+        (0x11, b'T'),
+        (0x20, b'U'),
+        (0x09, b'V'),
+        (0x0D, b'W'),
+        (0x07, b'X'),
+        (0x10, b'Y'),
+        (0x06, b'Z'),
+        (0x1D, b'0'),
+        (0x12, b'1'),
+        (0x13, b'2'),
+        (0x14, b'3'),
+        (0x15, b'4'),
+        (0x17, b'5'),
+        (0x16, b'6'),
+        (0x1A, b'7'),
+        (0x1C, b'8'),
+        (0x19, b'9'),
+    ];
+    // F1..F20 by their kVK_F* codes, in order.
+    const F_KEYS: [u16; 20] = [
+        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71,
+        0x6A, 0x40, 0x4F, 0x50, 0x5A,
+    ];
+    if let Some(&(_, c)) = LETTERS.iter().find(|(k, _)| *k == code) {
+        return Some(u16::from(c));
+    }
+    if let Some(i) = F_KEYS.iter().position(|&k| k == code) {
+        return Some(0x70 + i as u16);
+    }
+    Some(match code {
+        0x52 => 0x60, // keypad 0..9
+        0x53 => 0x61,
+        0x54 => 0x62,
+        0x55 => 0x63,
+        0x56 => 0x64,
+        0x57 => 0x65,
+        0x58 => 0x66,
+        0x59 => 0x67,
+        0x5B => 0x68,
+        0x5C => 0x69,
+        0x43 => 0x6A,        // keypad *
+        0x45 => 0x6B,        // keypad +
+        0x4E => 0x6D,        // keypad -
+        0x41 => 0x6E,        // keypad .
+        0x4B => 0x6F,        // keypad /
+        0x4C | 0x24 => 0x0D, // Enter, Return
+        0x30 => 0x09,        // Tab
+        0x31 => 0x20,        // Space
+        0x33 => VK_BACK,     // Delete (backspace)
+        0x35 => VK_ESCAPE,
+        0x75 => 0x2E, // Forward delete
+        0x72 => 0x2D, // Help (Insert on PC keyboards)
+        0x73 => 0x24, // Home
+        0x77 => 0x23, // End
+        0x74 => 0x21, // Page Up
+        0x79 => 0x22, // Page Down
+        0x7B => 0x25, // arrows
+        0x7E => 0x26,
+        0x7C => 0x27,
+        0x7D => 0x28,
+        0x39 => 0x14, // Caps Lock
+        0x29 => 0xBA, // ;
+        0x18 => 0xBB, // =
+        0x2B => 0xBC, // ,
+        0x1B => 0xBD, // -
+        0x2F => 0xBE, // .
+        0x2C => 0xBF, // /
+        0x32 => 0xC0, // `
+        0x21 => 0xDB, // [
+        0x2A => 0xDC, // backslash
+        0x1E => 0xDD, // ]
+        0x27 => 0xDE, // '
+        0x38 | 0x3C => VK_SHIFT,
+        0x3B | 0x3E => VK_CONTROL,
+        0x3A | 0x3D => VK_MENU,
+        0x37 | 0x36 => VK_LWIN, // Command
+        _ => return None,
+    })
 }
 
 pub fn key_name(vk: u16) -> String {
@@ -255,6 +368,62 @@ pub fn key_name(vk: u16) -> String {
         0x05 => "Mouse 4".into(),
         0x06 => "Mouse 5".into(),
         _ => format!("Key {vk:#04X}"),
+    }
+}
+
+#[cfg(test)]
+mod mac_key_tests {
+    use super::*;
+
+    #[test]
+    fn mac_key_codes_map_to_windows_codes() {
+        assert_eq!(vk_from_mac(0x00), Some(u16::from(b'A')));
+        assert_eq!(vk_from_mac(0x06), Some(u16::from(b'Z')));
+        assert_eq!(vk_from_mac(0x12), Some(u16::from(b'1')));
+        assert_eq!(vk_from_mac(0x1D), Some(u16::from(b'0')));
+        assert_eq!(vk_from_mac(0x61), Some(VK_F6));
+        assert_eq!(vk_from_mac(0x62), Some(VK_F7));
+        assert_eq!(vk_from_mac(0x64), Some(VK_F8));
+        assert_eq!(vk_from_mac(0x7A).map(key_name).as_deref(), Some("F1"));
+        assert_eq!(vk_from_mac(0x5A).map(key_name).as_deref(), Some("F20"));
+        assert_eq!(vk_from_mac(0x35), Some(VK_ESCAPE));
+        assert_eq!(vk_from_mac(0x24).map(key_name).as_deref(), Some("Enter"));
+        assert!(
+            vk_from_mac(0x37).is_some_and(is_modifier),
+            "Command is a modifier"
+        );
+        assert_eq!(vk_from_mac(0x3F), None, "Fn has no Windows key");
+        // Every mapped key (bar modifiers, which can't be hotkeys) has a name.
+        for code in 0..0x80 {
+            if let Some(vk) = vk_from_mac(code).filter(|&vk| !is_modifier(vk)) {
+                assert!(!key_name(vk).starts_with("Key "), "{code:#x}");
+            }
+        }
+        // No two physical keys map to the same Windows key, except the
+        // intended pairs (left/right modifiers, Return/Enter).
+        let mut seen = std::collections::HashMap::new();
+        for code in 0..0x80u16 {
+            if let Some(vk) = vk_from_mac(code)
+                && let Some(prev) = seen.insert(vk, code)
+            {
+                let pair = [prev, code];
+                let ok = [
+                    [0x24, 0x4C],
+                    [0x38, 0x3C],
+                    [0x3B, 0x3E],
+                    [0x3A, 0x3D],
+                    [0x36, 0x37],
+                ];
+                assert!(
+                    ok.iter().any(|p| {
+                        let mut q = pair;
+                        q.sort();
+                        *p == q
+                    }),
+                    "{pair:x?}"
+                );
+            }
+        }
     }
 }
 

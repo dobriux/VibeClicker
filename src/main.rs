@@ -16,6 +16,7 @@ mod tray;
 mod updater;
 mod worker;
 
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -23,6 +24,7 @@ use windows::Win32::UI::HiDpi::{
 fn main() -> eframe::Result {
     // Use real pixel coordinates everywhere (hooks, SetCursorPos) on scaled displays.
     // SAFETY: plain Win32 call; fails harmlessly if awareness was already set.
+    #[cfg(windows)]
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
     let after_update = std::env::args().any(|a| a == single::AFTER_UPDATE_FLAG);

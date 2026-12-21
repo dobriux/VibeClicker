@@ -9,6 +9,8 @@
 //!   upgrades it (so Windows "Installed apps" shows the right version) and
 //!   starts it again.
 //! * Portable copy: download the new exe, verify it, swap it in and restart.
+//! * macOS: download VibeClicker-macOS.zip (the .app), verify it, swap the
+//!   .app bundle in place and open the new one.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,8 +18,15 @@ use std::sync::{Arc, Mutex};
 
 pub const REPO: &str = "dobriux/VibeClicker";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The file this platform updates from (and its checksum).
+#[cfg(not(target_os = "macos"))]
 const EXE_ASSET: &str = "VibeClicker.exe";
+#[cfg(not(target_os = "macos"))]
 const SHA_ASSET: &str = "VibeClicker.exe.sha256";
+#[cfg(target_os = "macos")]
+const EXE_ASSET: &str = "VibeClicker-macOS.zip";
+#[cfg(target_os = "macos")]
+const SHA_ASSET: &str = "VibeClicker-macOS.zip.sha256";
 const SETUP_ASSET: &str = "VibeClicker-Setup.exe";
 const SETUP_SHA_ASSET: &str = "VibeClicker-Setup.exe.sha256";
 const USER_AGENT: &str = concat!("VibeClicker-updater/", env!("CARGO_PKG_VERSION"));
@@ -130,8 +139,27 @@ fn is_newer(release: &Release) -> bool {
     semver::Version::parse(CURRENT_VERSION).is_ok_and(|cur| release.version > cur)
 }
 
+/// The HTTP client. On macOS it uses Apple's TLS (the system certificates).
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        #[cfg(target_os = "macos")]
+        let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .build(),
+            )
+            .build();
+        #[cfg(not(target_os = "macos"))]
+        let config = ureq::Agent::config_builder().build();
+        ureq::Agent::new_with_config(config)
+    });
+    &AGENT
+}
+
 fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-    ureq::get(url)
+    agent()
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| e.to_string())
@@ -140,7 +168,8 @@ fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
 /// Ask GitHub for the latest release. `Ok(None)` means we're up to date.
 pub fn check() -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = ureq::get(&url)
+    let resp = agent()
+        .get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .call();
@@ -154,6 +183,7 @@ pub fn check() -> Result<Option<Release>, String> {
 }
 
 /// True when this exe was installed by the installer (its uninstaller is next to it).
+#[cfg(not(target_os = "macos"))]
 pub fn is_installed() -> bool {
     std::env::current_exe()
         .ok()
@@ -186,6 +216,7 @@ fn download_verified(url: &str, sha_url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Download, verify and apply the update, then restart. Only returns on error.
+#[cfg(not(target_os = "macos"))]
 pub fn install(release: &Release) -> Result<(), String> {
     if is_installed()
         && let Some((setup_url, setup_sha_url)) = &release.setup
@@ -217,6 +248,70 @@ pub fn install(release: &Release) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Updated, but could not restart: {e}"))?;
     crate::tray::remove();
+    std::process::exit(0);
+}
+
+/// macOS: swap the whole VibeClicker.app for the new one, then open it.
+/// Only returns on error.
+#[cfg(target_os = "macos")]
+pub fn install(release: &Release) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // .../VibeClicker.app/Contents/MacOS/VibeClicker
+    let bundle = exe
+        .ancestors()
+        .nth(3)
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or("This copy isn't inside VibeClicker.app; download the new version from the release page.")?
+        .to_path_buf();
+    let parent = bundle.parent().ok_or("Could not find the app's folder")?;
+    let bytes = download_verified(&release.exe_url, &release.sha_url)?;
+
+    // Unpack next to the app, so swapping it in is a rename on the same disk.
+    let staging = parent.join(format!(".VibeClicker-update-{}", release.version));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| {
+        format!(
+            "Could not write next to the app in {}: {e}",
+            parent.display()
+        )
+    })?;
+    let fail = |msg: String| {
+        let _ = fs::remove_dir_all(&staging);
+        Err(msg)
+    };
+    let zip = staging.join("update.zip");
+    if let Err(e) = fs::write(&zip, &bytes) {
+        return fail(e.to_string());
+    }
+    let unpacked = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&zip)
+        .arg(&staging)
+        .status();
+    let new_app = staging.join("VibeClicker.app");
+    if !unpacked.is_ok_and(|s| s.success()) || !new_app.join("Contents/MacOS").is_dir() {
+        return fail("Could not unpack the update.".into());
+    }
+    let old_app = staging.join("old.app");
+    if let Err(e) = fs::rename(&bundle, &old_app) {
+        return fail(format!("Could not replace the app: {e}"));
+    }
+    if let Err(e) = fs::rename(&new_app, &bundle) {
+        let _ = fs::rename(&old_app, &bundle);
+        return fail(format!("Could not replace the app: {e}"));
+    }
+    let _ = fs::remove_dir_all(&staging);
+
+    // The new copy waits for this one to exit (single-instance guard).
+    Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(&bundle)
+        .args(["--args", crate::single::AFTER_UPDATE_FLAG])
+        .spawn()
+        .map_err(|e| format!("Updated, but could not restart: {e}"))?;
     std::process::exit(0);
 }
 
