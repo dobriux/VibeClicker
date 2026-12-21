@@ -1,0 +1,65 @@
+//! Settings and the last recording, kept in %APPDATA%\VibeClicker.
+
+use crate::clicker::ClickerConfig;
+use crate::recording::PlaybackConfig;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub clicker: ClickerConfig,
+    pub playback: PlaybackConfig,
+    pub check_updates_on_start: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            clicker: ClickerConfig::default(),
+            playback: PlaybackConfig::default(),
+            check_updates_on_start: true,
+        }
+    }
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("VibeClicker");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+pub fn last_recording_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("last_recording.json"))
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        Some(data_dir()?.join("settings.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let (Some(path), Ok(json)) = (Self::path(), serde_json::to_string_pretty(self)) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"check_updates_on_start": false}"#).unwrap();
+        assert!(!s.check_updates_on_start);
+        assert_eq!(s.clicker, ClickerConfig::default());
+    }
+}

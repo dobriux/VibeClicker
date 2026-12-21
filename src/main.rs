@@ -1,0 +1,36 @@
+// No console window in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod clicker;
+mod hooks;
+mod input;
+mod recording;
+mod settings;
+mod updater;
+mod worker;
+
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+
+fn main() -> eframe::Result {
+    // Use real pixel coordinates everywhere (hooks, SetCursorPos) on scaled displays.
+    // SAFETY: plain Win32 call; fails harmlessly if awareness was already set.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    let hook_events = hooks::start();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("VibeClicker {}", updater::CURRENT_VERSION))
+            .with_inner_size([460.0, 600.0])
+            .with_min_inner_size([400.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "VibeClicker",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::VibeApp::new(cc, hook_events)))),
+    )
+}

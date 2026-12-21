@@ -1,0 +1,53 @@
+# Push a tag like v0.2.0 to publish a release.
+# The installed app checks the latest GitHub release and updates itself
+# from the VibeClicker.exe asset (verified against VibeClicker.exe.sha256).
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($tag -ne $ver) {
+            Write-Error "Tag v$tag does not match Cargo.toml version $ver. Bump the version in Cargo.toml first."
+            exit 1
+          }
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/vibeclicker.exe dist/VibeClicker.exe
+          $hash = (Get-FileHash dist/VibeClicker.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path dist/VibeClicker.exe.sha256 -Value $hash -NoNewline -Encoding ascii
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/VibeClicker.exe
+            dist/VibeClicker.exe.sha256
+          generate_release_notes: true
