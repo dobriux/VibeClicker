@@ -30,6 +30,50 @@ pub struct Release {
     sha_url: String,
     /// Installer and its checksum, if the release has them.
     setup: Option<(String, String)>,
+    /// What changed, from the release description.
+    pub notes: Vec<Note>,
+}
+
+/// One line of release notes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    Heading(String),
+    Item(String),
+}
+
+/// Turn a release description into headings and bullet points.
+///
+/// The release workflow writes one `## subject` section per commit with the
+/// commit body (`- ` bullets, wrapped onto indented lines) below it.
+pub fn parse_notes(body: &str) -> Vec<Note> {
+    let mut notes: Vec<Note> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim_end();
+        let text = line.trim();
+        if text.is_empty()
+            || text.contains("Full Changelog")
+            || text.starts_with("Co-Authored-By:")
+            || text.starts_with("Signed-off-by:")
+        {
+            continue;
+        }
+        let clean = |t: &str| t.replace("**", "").replace('`', "");
+        if let Some(h) = text.strip_prefix('#') {
+            notes.push(Note::Heading(clean(h.trim_start_matches('#').trim())));
+        } else if let Some(item) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+            notes.push(Note::Item(clean(item.trim())));
+        } else if line.starts_with(char::is_whitespace)
+            && let Some(Note::Item(last)) = notes.last_mut()
+        {
+            // A wrapped bullet continues on an indented line.
+            last.push(' ');
+            last.push_str(&clean(text));
+        } else {
+            notes.push(Note::Item(clean(text)));
+        }
+    }
+    notes.truncate(60);
+    notes
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +95,8 @@ struct GhRelease {
     #[serde(default)]
     prerelease: bool,
     assets: Vec<GhAsset>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +121,7 @@ fn parse_release(gh: GhRelease) -> Option<Release> {
         sha_url: url(SHA_ASSET)?,
         setup: url(SETUP_ASSET).zip(url(SETUP_SHA_ASSET)),
         page_url: gh.html_url.clone(),
+        notes: parse_notes(gh.body.as_deref().unwrap_or_default()),
         version,
     })
 }
@@ -201,12 +248,38 @@ pub fn spawn_install(state: Arc<Mutex<UpdateState>>, release: Release, ctx: egui
 mod tests {
     use super::*;
 
+    #[test]
+    fn notes_from_workflow_body() {
+        let body = "## Add click sequences\n\n- Sequence: a fourth option. A list of\n  steps, clicked in order.\n- Profiles: named setups.\n\n## Fix tray\n\nShowing the window works again.\nCo-Authored-By: Someone <a@b.c>\n";
+        assert_eq!(
+            parse_notes(body),
+            vec![
+                Note::Heading("Add click sequences".into()),
+                Note::Item("Sequence: a fourth option. A list of steps, clicked in order.".into()),
+                Note::Item("Profiles: named setups.".into()),
+                Note::Heading("Fix tray".into()),
+                Note::Item("Showing the window works again.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_skip_changelog_link_and_markdown() {
+        let body = "**Full Changelog**: https://example.invalid/compare/v1...v2";
+        assert!(parse_notes(body).is_empty());
+        assert_eq!(
+            parse_notes("* Use `--after-update` **now**"),
+            vec![Note::Item("Use --after-update now".into())]
+        );
+    }
+
     fn gh(tag: &str, assets: &[&str]) -> GhRelease {
         GhRelease {
             tag_name: tag.into(),
             html_url: "https://example.invalid/release".into(),
             draft: false,
             prerelease: false,
+            body: None,
             assets: assets
                 .iter()
                 .map(|n| GhAsset {

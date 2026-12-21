@@ -110,6 +110,8 @@ pub enum KeyOutcome {
     Swallow,
     /// A hotkey was pressed (swallowed).
     Hotkey(Action),
+    /// The hotkey of profile N was pressed (swallowed).
+    Profile(usize),
     /// The key pressed while rebinding (swallowed); `None` = cancelled with Esc.
     Captured(Option<Hotkey>),
     /// Esc while picking a spot on screen (passed through).
@@ -133,8 +135,16 @@ pub struct KeyFilter {
 
 impl KeyFilter {
     /// `key` is the key with the modifiers held at the time; `picking` is
-    /// whether a "pick a spot" is in progress.
-    pub fn on_key(&mut self, down: bool, key: Hotkey, picking: bool, keys: &Hotkeys) -> KeyOutcome {
+    /// whether a "pick a spot" is in progress; `profile_keys` holds each
+    /// profile's own hotkey, by profile index.
+    pub fn on_key(
+        &mut self,
+        down: bool,
+        key: Hotkey,
+        picking: bool,
+        keys: &Hotkeys,
+        profile_keys: &[Option<Hotkey>],
+    ) -> KeyOutcome {
         if !down {
             if self.swallow_vk == key.vk {
                 self.swallow_vk = 0;
@@ -156,13 +166,15 @@ impl KeyFilter {
         if key.vk == VK_ESCAPE && picking {
             return KeyOutcome::PickCancelled;
         }
-        match keys.action_for(key) {
-            Some(action) => {
-                self.swallow_vk = key.vk;
-                KeyOutcome::Hotkey(action)
-            }
-            None => KeyOutcome::Pass,
-        }
+        let outcome = if let Some(action) = keys.action_for(key) {
+            KeyOutcome::Hotkey(action)
+        } else if let Some(i) = profile_keys.iter().position(|k| *k == Some(key)) {
+            KeyOutcome::Profile(i)
+        } else {
+            return KeyOutcome::Pass;
+        };
+        self.swallow_vk = key.vk;
+        outcome
     }
 }
 
@@ -315,11 +327,11 @@ mod tests {
     }
 
     fn press(f: &mut KeyFilter, key: Hotkey, picking: bool) -> KeyOutcome {
-        f.on_key(true, key, picking, &Hotkeys::default())
+        f.on_key(true, key, picking, &Hotkeys::default(), &[])
     }
 
     fn release(f: &mut KeyFilter, key: Hotkey) -> KeyOutcome {
-        f.on_key(false, key, false, &Hotkeys::default())
+        f.on_key(false, key, false, &Hotkeys::default(), &[])
     }
 
     #[test]
@@ -384,6 +396,42 @@ mod tests {
         assert_eq!(press(&mut f, esc, true), KeyOutcome::PickCancelled);
         assert!(!KeyOutcome::PickCancelled.swallow());
         assert_eq!(press(&mut f, esc, false), KeyOutcome::Pass);
+    }
+
+    #[test]
+    fn profile_hotkeys_fire_and_hide_repeat() {
+        let mut f = KeyFilter::default();
+        let ctrl1 = Hotkey {
+            ctrl: true,
+            ..Hotkey::plain(0x31)
+        };
+        let profiles = [None, Some(ctrl1)];
+        let keys = Hotkeys::default();
+        assert_eq!(
+            f.on_key(true, ctrl1, false, &keys, &profiles),
+            KeyOutcome::Profile(1)
+        );
+        assert_eq!(
+            f.on_key(true, ctrl1, false, &keys, &profiles),
+            KeyOutcome::Swallow
+        );
+        assert_eq!(
+            f.on_key(false, ctrl1, false, &keys, &profiles),
+            KeyOutcome::Swallow
+        );
+        // Plain "1" is not Ctrl+1.
+        let one = Hotkey::plain(0x31);
+        assert_eq!(
+            f.on_key(true, one, false, &keys, &profiles),
+            KeyOutcome::Pass
+        );
+        // A global hotkey wins over a profile with the same key.
+        let f6 = Hotkey::plain(VK_F6);
+        let clash = [Some(f6)];
+        assert_eq!(
+            f.on_key(true, f6, false, &keys, &clash),
+            KeyOutcome::Hotkey(Action::Clicker)
+        );
     }
 
     #[test]

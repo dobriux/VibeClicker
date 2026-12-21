@@ -31,6 +31,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history and tags, to write release notes since the last release.
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -48,6 +51,27 @@ jobs:
           (Get-Content Cargo.toml) -replace '^version\s*=\s*".*"', "version = `"$version`"" | Set-Content Cargo.toml
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Releasing v$version"
+
+      - name: Release notes
+        # One "## subject" section per commit since the previous release, with the
+        # commit body below it. The app shows these in its update banner.
+        shell: pwsh
+        run: |
+          $prev = git describe --tags --abbrev=0 2>$null
+          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
+          $sep = [char]0x1e
+          $log = (git log $range --no-merges --format="%s%n%b$sep") -join "`n"
+          $sections = foreach ($entry in $log -split $sep) {
+            $lines = @($entry.Trim() -split "`n" | Where-Object { $_ -notmatch "^(Co-Authored-By|Signed-off-by):" })
+            if ($lines.Count -eq 0 -or -not $lines[0].Trim()) { continue }
+            $body = ($lines | Select-Object -Skip 1) -join "`n"
+            "## $($lines[0].Trim())`n`n$($body.Trim())`n"
+          }
+          $notes = ($sections -join "`n").Trim()
+          if (-not $notes) { $notes = "Maintenance release." }
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+          Get-Content release-notes.md
+          $global:LASTEXITCODE = 0
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -88,7 +112,7 @@ jobs:
           name: VibeClicker ${{ steps.version.outputs.version }}
           target_commitish: ${{ github.sha }}
           make_latest: true
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             dist/VibeClicker-Setup.exe
             dist/VibeClicker-Setup.exe.sha256

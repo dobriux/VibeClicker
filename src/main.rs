@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod clicker;
 mod hooks;
 mod input;
@@ -29,6 +30,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let start_hidden = std::env::args().any(|a| a == autostart::TRAY_FLAG);
+    autostart::refresh();
     let hook_events = hooks::start();
 
     let options = eframe::NativeOptions {
@@ -36,6 +39,8 @@ fn main() -> eframe::Result {
             .with_title(format!("VibeClicker {}", updater::CURRENT_VERSION))
             .with_inner_size([480.0, 780.0])
             .with_min_inner_size([440.0, 620.0])
+            // Started with Windows: stay in the tray until the user opens it.
+            .with_visible(!start_hidden)
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
                 width: 64,
@@ -43,9 +48,18 @@ fn main() -> eframe::Result {
             }),
         ..Default::default()
     };
+    // Started in the tray: keep even the first frame (which eframe always
+    // shows) off the screen. The window is centred when first opened.
+    let options = if start_hidden {
+        let mut o = options;
+        o.viewport = o.viewport.with_position([-32000.0, -32000.0]);
+        o
+    } else {
+        options
+    };
     eframe::run_native(
         "VibeClicker",
         options,
-        Box::new(move |cc| Ok(Box::new(app::VibeApp::new(cc, hook_events)))),
+        Box::new(move |cc| Ok(Box::new(app::VibeApp::new(cc, hook_events, start_hidden)))),
     )
 }

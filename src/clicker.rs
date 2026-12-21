@@ -3,7 +3,7 @@
 use crate::input::{self, MouseButton};
 use crate::worker::{Progress, sleep_until};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +118,12 @@ pub struct ClickerConfig {
     pub hold_min_ms: u64,
     pub hold_max_ms: u64,
     pub sequence: Vec<Step>,
+    /// Humanize: vary each sequence wait by up to ± this percent.
+    pub wait_jitter_enabled: bool,
+    pub wait_jitter_pct: u32,
+    /// Stop after `time_limit_min` minutes, in any mode.
+    pub time_limit_enabled: bool,
+    pub time_limit_min: u64,
     /// Settings from before v0.1.5 had `"double_click": true` instead of `kind`.
     /// Read only; see [`ClickerConfig::migrate`].
     #[serde(rename = "double_click", skip_serializing)]
@@ -150,6 +156,10 @@ impl Default for ClickerConfig {
             hold_min_ms: 40,
             hold_max_ms: 90,
             sequence: Vec::new(),
+            wait_jitter_enabled: false,
+            wait_jitter_pct: 20,
+            time_limit_enabled: false,
+            time_limit_min: 30,
             legacy_double_click: false,
         }
     }
@@ -197,6 +207,22 @@ impl ClickerConfig {
         }
     }
 
+    /// How long to wait after `step`, varied by the Humanize setting.
+    pub fn step_wait(&self, step: &Step) -> Duration {
+        let ms = if self.wait_jitter_enabled {
+            vary_wait(step.wait_ms, self.wait_jitter_pct)
+        } else {
+            step.wait_ms
+        };
+        Duration::from_millis(ms.max(1))
+    }
+
+    /// When the run should end because of the time limit, if one is set.
+    pub fn deadline(&self, start: Instant) -> Option<Instant> {
+        self.time_limit_enabled
+            .then(|| start + Duration::from_secs(self.time_limit_min.max(1) * 60))
+    }
+
     /// Whether Hold mode applies (a sequence always clicks).
     pub fn holds(&self) -> bool {
         self.kind == ClickKind::Hold && self.target != Target::Sequence
@@ -226,6 +252,34 @@ pub fn jitter(p: (i32, i32), radius: u32) -> (i32, i32) {
         p.0 + (r * a.cos()).round() as i32,
         p.1 + (r * a.sin()).round() as i32,
     )
+}
+
+/// `ms` changed by a random amount of up to ± `pct` percent (capped at 90%).
+pub fn vary_wait(ms: u64, pct: u32) -> u64 {
+    let delta = ms * u64::from(pct.min(90)) / 100;
+    if delta == 0 {
+        return ms;
+    }
+    rand::random_range(ms - delta..=ms + delta).max(1)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Go,
+    Stopped,
+    TimeUp,
+}
+
+/// Sleep until `next`, but wake at `end` (the time limit) if that comes first.
+fn wait(next: Instant, end: Option<Instant>, stop: &AtomicBool) -> Wait {
+    let target = end.map_or(next, |e| next.min(e));
+    if !sleep_until(target, stop) {
+        return Wait::Stopped;
+    }
+    if end.is_some_and(|e| Instant::now() >= e) {
+        return Wait::TimeUp;
+    }
+    Wait::Go
 }
 
 /// Press and release, holding for `hold`.
@@ -259,9 +313,16 @@ fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
     let placed_at = cfg.next_target().inspect(|&(x, y)| input::move_to(x, y));
     input::button(cfg.button, true);
     let start = Instant::now();
+    let end = cfg.deadline(start);
     let msg = loop {
-        if !sleep_until(Instant::now() + Duration::from_millis(50), &progress.stop) {
-            break "Released.".to_owned();
+        match wait(
+            Instant::now() + Duration::from_millis(50),
+            end,
+            &progress.stop,
+        ) {
+            Wait::Go => {}
+            Wait::Stopped => break "Released.".to_owned(),
+            Wait::TimeUp => break "Time's up, released.".to_owned(),
         }
         if cfg.stop_on_mouse_move
             && let Some(p) = placed_at
@@ -281,7 +342,6 @@ fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
     ));
 }
 
-/// Runs on a worker thread until done or `progress.stop` is set.
 /// Sequence mode: click each step in order, wait, and start over.
 fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
     if cfg.sequence.is_empty() {
@@ -293,6 +353,7 @@ fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
     let mut rounds: u64 = 0;
     let mut placed_at: Option<(i32, i32)> = None;
     let mut next_click = Instant::now();
+    let end = cfg.deadline(next_click);
     loop {
         if cfg.limit_enabled && rounds >= cfg.limit {
             progress.finish(&format!(
@@ -302,12 +363,22 @@ fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
             return;
         }
         for step in &cfg.sequence {
-            if !sleep_until(next_click, &progress.stop) {
-                progress.finish(&format!(
-                    "Stopped after {rounds} full round{} ({clicks} clicks).",
-                    plural(rounds)
-                ));
-                return;
+            match wait(next_click, end, &progress.stop) {
+                Wait::Go => {}
+                Wait::Stopped => {
+                    progress.finish(&format!(
+                        "Stopped after {rounds} full round{} ({clicks} clicks).",
+                        plural(rounds)
+                    ));
+                    return;
+                }
+                Wait::TimeUp => {
+                    progress.finish(&format!(
+                        "Time's up: {rounds} full round{} ({clicks} clicks).",
+                        plural(rounds)
+                    ));
+                    return;
+                }
             }
             if cfg.stop_on_mouse_move
                 && let Some(p) = placed_at
@@ -325,13 +396,13 @@ fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
             clicks += 1;
             progress.count.store(clicks, Ordering::Relaxed);
             progress.repaint();
-            next_click =
-                (next_click + Duration::from_millis(step.wait_ms.max(1))).max(Instant::now());
+            next_click = (next_click + cfg.step_wait(step)).max(Instant::now());
         }
         rounds += 1;
     }
 }
 
+/// Runs on a worker thread until done or `progress.stop` is set.
 pub fn run(cfg: &ClickerConfig, progress: &Progress) {
     if cfg.target == Target::Sequence {
         run_sequence(cfg, progress);
@@ -343,6 +414,7 @@ pub fn run(cfg: &ClickerConfig, progress: &Progress) {
     }
     let mut placed_at: Option<(i32, i32)> = None;
     let mut next_click = Instant::now();
+    let end = cfg.deadline(next_click);
     let mut done: u64 = 0;
 
     loop {
@@ -350,9 +422,16 @@ pub fn run(cfg: &ClickerConfig, progress: &Progress) {
             progress.finish(&format!("Done: {done} clicks."));
             return;
         }
-        if !sleep_until(next_click, &progress.stop) {
-            progress.finish(&format!("Stopped after {done} clicks."));
-            return;
+        match wait(next_click, end, &progress.stop) {
+            Wait::Go => {}
+            Wait::Stopped => {
+                progress.finish(&format!("Stopped after {done} clicks."));
+                return;
+            }
+            Wait::TimeUp => {
+                progress.finish(&format!("Time's up: {done} clicks."));
+                return;
+            }
         }
         if cfg.stop_on_mouse_move
             && let Some(p) = placed_at
@@ -395,6 +474,57 @@ mod tests {
             let d = cfg.next_delay().as_millis();
             assert!((80..=150).contains(&d), "{d}");
         }
+    }
+
+    #[test]
+    fn varied_wait_stays_in_range() {
+        assert_eq!(vary_wait(1000, 0), 1000);
+        for _ in 0..1000 {
+            let ms = vary_wait(1000, 20);
+            assert!((800..=1200).contains(&ms), "{ms}");
+        }
+        // Capped at ±90% so a wait never drops to zero.
+        for _ in 0..1000 {
+            assert!(vary_wait(100, 500) >= 10);
+        }
+    }
+
+    #[test]
+    fn step_wait_uses_jitter_only_when_on() {
+        let mut cfg = ClickerConfig::default();
+        let step = Step::at(0, 0, None);
+        assert_eq!(cfg.step_wait(&step), Duration::from_millis(500));
+        cfg.wait_jitter_enabled = true;
+        cfg.wait_jitter_pct = 10;
+        for _ in 0..200 {
+            let ms = cfg.step_wait(&step).as_millis();
+            assert!((450..=550).contains(&ms), "{ms}");
+        }
+    }
+
+    #[test]
+    fn deadline_only_when_enabled() {
+        let mut cfg = ClickerConfig::default();
+        let t = Instant::now();
+        assert_eq!(cfg.deadline(t), None);
+        cfg.time_limit_enabled = true;
+        cfg.time_limit_min = 2;
+        assert_eq!(cfg.deadline(t), Some(t + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn wait_ends_early_at_time_limit_or_stop() {
+        let stop = AtomicBool::new(false);
+        let now = Instant::now();
+        let far = now + Duration::from_secs(5);
+        assert_eq!(
+            wait(far, Some(now + Duration::from_millis(20)), &stop),
+            Wait::TimeUp
+        );
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert_eq!(wait(Instant::now(), None, &stop), Wait::Go);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(wait(far, None, &stop), Wait::Stopped);
     }
 
     #[test]

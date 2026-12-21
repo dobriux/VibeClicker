@@ -1,7 +1,7 @@
 //! Settings and the last recording, kept in %APPDATA%\VibeClicker.
 
 use crate::clicker::ClickerConfig;
-use crate::keys::Hotkeys;
+use crate::keys::{Hotkey, Hotkeys};
 use crate::recording::PlaybackConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -11,6 +11,9 @@ use std::path::PathBuf;
 pub struct Profile {
     pub name: String,
     pub clicker: ClickerConfig,
+    /// Starts (or stops) this profile directly, from any window.
+    #[serde(default)]
+    pub hotkey: Option<Hotkey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +93,7 @@ impl Settings {
             self.profiles.push(Profile {
                 name: DEFAULT_PROFILE.into(),
                 clicker: self.clicker.clone(),
+                hotkey: None,
             });
             self.active_profile = 0;
         }
@@ -135,7 +139,11 @@ impl Settings {
 
     fn push_profile(&mut self, name: String, clicker: ClickerConfig) {
         self.sync_profile();
-        self.profiles.push(Profile { name, clicker });
+        self.profiles.push(Profile {
+            name,
+            clicker,
+            hotkey: None,
+        });
         self.switch_profile(self.profiles.len() - 1);
     }
 
@@ -161,6 +169,43 @@ impl Settings {
         self.active_profile = self.active_profile.min(self.profiles.len() - 1);
         self.clicker = self.profiles[self.active_profile].clicker.clone();
         true
+    }
+
+    /// Each profile's hotkey, by index, for the keyboard hook.
+    pub fn profile_hotkeys(&self) -> Vec<Option<Hotkey>> {
+        self.profiles.iter().map(|p| p.hotkey).collect()
+    }
+
+    /// Give the active profile a hotkey (`None` removes it). A key used by a
+    /// main action is refused; a key used by another profile moves here and
+    /// that profile's name is returned.
+    pub fn set_profile_hotkey(&mut self, key: Option<Hotkey>) -> Result<Option<String>, String> {
+        let i = self.active_profile;
+        if let Some(k) = key
+            && let Some(action) = self.hotkeys.action_for(k)
+        {
+            return Err(format!(
+                "{} is already used to {}",
+                k.label(),
+                action.describe().to_lowercase()
+            ));
+        }
+        let moved_from = key.and_then(|k| self.clear_profile_hotkey(k, Some(i)));
+        if let Some(p) = self.profiles.get_mut(i) {
+            p.hotkey = key;
+        }
+        Ok(moved_from)
+    }
+
+    /// Remove `key` from any profile other than `except`; returns that profile's name.
+    pub fn clear_profile_hotkey(&mut self, key: Hotkey, except: Option<usize>) -> Option<String> {
+        let (_, p) = self
+            .profiles
+            .iter_mut()
+            .enumerate()
+            .find(|(j, p)| Some(*j) != except && p.hotkey == Some(key))?;
+        p.hotkey = None;
+        Some(p.name.clone())
     }
 
     /// `base`, or `base 2`, `base 3`, … if another profile already has it
@@ -266,6 +311,31 @@ mod tests {
         assert!(s.delete_profile());
         assert_eq!(names(&s), ["New profile"]);
         assert_eq!(s.clicker.fixed_ms, 77);
+    }
+
+    #[test]
+    fn profile_hotkeys_cannot_clash() {
+        use crate::keys::VK_F6;
+        let ctrl1 = Hotkey {
+            ctrl: true,
+            ..Hotkey::plain(0x31)
+        };
+        let mut s = Settings::default();
+        s.normalize_profiles();
+        // A main hotkey is refused.
+        assert!(s.set_profile_hotkey(Some(Hotkey::plain(VK_F6))).is_err());
+        assert_eq!(s.profiles[0].hotkey, None);
+
+        assert_eq!(s.set_profile_hotkey(Some(ctrl1)), Ok(None));
+        s.new_profile();
+        // Taking a key from another profile moves it.
+        assert_eq!(
+            s.set_profile_hotkey(Some(ctrl1)),
+            Ok(Some("Default".into()))
+        );
+        assert_eq!(s.profile_hotkeys(), vec![None, Some(ctrl1)]);
+        assert_eq!(s.set_profile_hotkey(None), Ok(None));
+        assert_eq!(s.profile_hotkeys(), vec![None, None]);
     }
 
     #[test]

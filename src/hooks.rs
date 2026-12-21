@@ -41,6 +41,8 @@ pub enum PickPurpose {
 #[derive(Clone, Copy, Debug)]
 pub enum HookEvent {
     Hotkey(crate::keys::Action),
+    /// The hotkey of profile N was pressed.
+    ProfileHotkey(usize),
     /// The user pressed a key while rebinding a hotkey (`None` = cancelled with Esc).
     KeyCaptured(Option<Hotkey>),
     Tray(TrayCommand),
@@ -56,6 +58,7 @@ struct State {
     pick: Mutex<Option<PickPurpose>>,
     swallow_left_up: AtomicBool,
     hotkeys: Mutex<Hotkeys>,
+    profile_keys: Mutex<Vec<Option<Hotkey>>>,
     keys: Mutex<KeyFilter>,
 }
 
@@ -71,6 +74,7 @@ static STATE: LazyLock<State> = LazyLock::new(|| State {
         record: Hotkey::plain(crate::keys::VK_F7),
         play: Hotkey::plain(crate::keys::VK_F8),
     }),
+    profile_keys: Mutex::new(Vec::new()),
     keys: Mutex::new(KeyFilter::default()),
 });
 
@@ -109,6 +113,11 @@ pub fn start() -> Receiver<HookEvent> {
 
 pub fn set_hotkeys(keys: Hotkeys) {
     *STATE.hotkeys.lock().unwrap() = keys;
+}
+
+/// Each profile's own hotkey, by profile index.
+pub fn set_profile_hotkeys(keys: Vec<Option<Hotkey>>) {
+    *STATE.profile_keys.lock().unwrap() = keys;
 }
 
 /// The next key press (with modifiers) is reported as `HookEvent::KeyCaptured`
@@ -240,13 +249,15 @@ fn on_key(msg: u32, vk: u16) -> bool {
     };
     let picking = STATE.pick.lock().unwrap().is_some();
     let hotkeys = *STATE.hotkeys.lock().unwrap();
+    let profile_keys = STATE.profile_keys.lock().unwrap().clone();
     let outcome = STATE
         .keys
         .lock()
         .unwrap()
-        .on_key(down, key, picking, &hotkeys);
+        .on_key(down, key, picking, &hotkeys, &profile_keys);
     match outcome {
         KeyOutcome::Hotkey(action) => emit(HookEvent::Hotkey(action)),
+        KeyOutcome::Profile(i) => emit(HookEvent::ProfileHotkey(i)),
         KeyOutcome::Captured(key) => emit(HookEvent::KeyCaptured(key)),
         KeyOutcome::PickCancelled => {
             if STATE.pick.lock().unwrap().take().is_some() {

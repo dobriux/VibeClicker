@@ -15,6 +15,14 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// What a captured key press is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rebind {
+    Action(KeyAction),
+    /// The active profile's own hotkey.
+    Profile,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Clicker,
@@ -39,15 +47,25 @@ pub struct VibeApp {
     update: Arc<Mutex<UpdateState>>,
     last_check: Option<Instant>,
     /// Which hotkey is waiting for a key press in Settings.
-    rebinding: Option<KeyAction>,
+    rebinding: Option<Rebind>,
     /// Hotkeys last sent to the hook thread.
     active_hotkeys: Hotkeys,
+    /// Profile hotkeys last sent to the hook thread.
+    active_profile_keys: Vec<Option<keys::Hotkey>>,
     /// The window is hidden to the tray.
     hidden: bool,
     /// Minimized state last frame, so we hide only when the window *becomes*
     /// minimized. Right after `show_window` it still reads as minimized for a
     /// frame or two, and hiding on the state alone would undo the show.
     was_minimized: bool,
+    /// Mirrors the Run registry value ("Start with Windows").
+    autostart: bool,
+    /// Frames left in which to re-hide a window started with `--tray`: eframe
+    /// shows the window after painting its first frame whatever we asked for.
+    hide_frames: u8,
+    /// Started in the tray at an off-screen position; move it on screen once
+    /// it is first shown and restored (Windows ignores moves while minimized).
+    offscreen: bool,
     /// Profile row state: `Some(text)` while renaming.
     renaming: Option<String>,
     /// The Delete button was clicked once and waits for confirmation.
@@ -59,7 +77,11 @@ pub struct VibeApp {
 const ROW_LABEL_W: f32 = 64.0;
 
 impl VibeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, hook_rx: Receiver<HookEvent>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        hook_rx: Receiver<HookEvent>,
+        start_hidden: bool,
+    ) -> Self {
         t::install(&cc.egui_ctx);
         hooks::set_repaint_context(&cc.egui_ctx);
         let settings = Settings::load();
@@ -74,11 +96,20 @@ impl VibeApp {
             last_check = Some(Instant::now());
         }
         hooks::set_hotkeys(settings.hotkeys);
+        if start_hidden {
+            // Keep the brief first-frame show (see `hide_frames`) off the screen.
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
         Self {
             active_hotkeys: settings.hotkeys,
+            active_profile_keys: Vec::new(),
             rebinding: None,
-            hidden: false,
+            hidden: start_hidden,
             was_minimized: false,
+            autostart: crate::autostart::is_enabled(),
+            hide_frames: if start_hidden { 3 } else { 0 },
+            offscreen: start_hidden,
             renaming: None,
             confirm_delete: false,
             saved_settings: settings.clone(),
@@ -202,6 +233,7 @@ impl VibeApp {
                 HookEvent::Hotkey(KeyAction::Record) => self.toggle_recording(false),
                 HookEvent::Hotkey(KeyAction::Play) => self.toggle_playback(),
                 HookEvent::KeyCaptured(key) => self.finish_rebind(key),
+                HookEvent::ProfileHotkey(i) => self.profile_hotkey(i),
                 HookEvent::Tray(cmd) => match cmd {
                     TrayCommand::Show => self.show_window(),
                     TrayCommand::ToggleClicker => self.toggle_clicker(),
@@ -270,20 +302,49 @@ impl VibeApp {
         self.settings.hotkeys.get(a).label()
     }
 
-    fn begin_rebind(&mut self, a: KeyAction) {
-        self.rebinding = Some(a);
+    fn begin_rebind(&mut self, target: Rebind) {
+        self.rebinding = Some(target);
         hooks::capture_next_key(true);
-        self.status = format!("Press the new key for \"{}\"… (Esc cancels)", a.describe());
+        let what = match target {
+            Rebind::Action(a) => a.describe().to_owned(),
+            Rebind::Profile => format!("profile {}", self.settings.profile_name()),
+        };
+        self.status = format!("Press the new key for \"{what}\"… (Esc cancels)");
+    }
+
+    fn cancel_rebind(&mut self) {
+        self.rebinding = None;
+        hooks::capture_next_key(false);
+        self.status = "Hotkey unchanged".into();
     }
 
     fn finish_rebind(&mut self, key: Option<keys::Hotkey>) {
-        let Some(action) = self.rebinding.take() else {
+        let Some(target) = self.rebinding.take() else {
             return;
         };
         let Some(key) = key else {
             self.status = "Hotkey unchanged".into();
             return;
         };
+        let action = match target {
+            Rebind::Action(a) => a,
+            Rebind::Profile => {
+                let name = self.settings.profile_name().to_owned();
+                self.status = match self.settings.set_profile_hotkey(Some(key)) {
+                    Ok(None) => format!("{} now starts \"{name}\"", key.label()),
+                    Ok(Some(from)) => {
+                        format!(
+                            "{} now starts \"{name}\" (removed from \"{from}\")",
+                            key.label()
+                        )
+                    }
+                    Err(e) => e,
+                };
+                return;
+            }
+        };
+        // A main hotkey takes the key away from a profile that had it.
+        let from_profile = self.settings.clear_profile_hotkey(key, None);
         self.status = match self.settings.hotkeys.rebind(action, key) {
             Some((other, moved_to)) => format!(
                 "{} is now \"{}\"; \"{}\" moved to {}",
@@ -294,10 +355,28 @@ impl VibeApp {
             ),
             None => format!("{} is now \"{}\"", key.label(), action.describe()),
         };
+        if let Some(name) = from_profile {
+            self.status
+                .push_str(&format!(" (removed from profile \"{name}\")"));
+        }
+    }
+
+    /// A profile's own hotkey: start that profile, or stop the clicker if it runs.
+    fn profile_hotkey(&mut self, index: usize) {
+        if self.clicker_running() {
+            self.stop_clicker();
+            return;
+        }
+        if index >= self.settings.profiles.len() || self.recording_since.is_some() {
+            return;
+        }
+        self.settings.switch_profile(index);
+        self.toggle_clicker();
     }
 
     fn show_window(&mut self) {
         self.hidden = false;
+        self.hide_frames = 0;
         self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         self.ctx
             .send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -314,11 +393,18 @@ impl VibeApp {
             ));
         }
         if let Some(job) = self.clicker.as_ref().filter(|j| j.is_running()) {
-            return Some(if self.settings.clicker.holds() {
-                (t::ACCENT, format!("Holding · {} s", job.count()))
+            let text = if self.settings.clicker.holds() {
+                format!("Holding · {} s", job.count())
             } else {
-                (t::ACCENT, format!("Clicking · {} clicks", job.count()))
-            });
+                format!("Clicking · {} clicks", job.count())
+            };
+            // Name the profile once there is more than one to tell apart.
+            let text = if self.settings.profiles.len() > 1 {
+                format!("{} · {text}", self.settings.profile_name())
+            } else {
+                text
+            };
+            return Some((t::ACCENT, text));
         }
         if let Some(job) = self.player.as_ref().filter(|j| j.is_running()) {
             return Some((t::ACCENT, format!("Playing · {} repeats done", job.count())));
@@ -843,6 +929,25 @@ impl VibeApp {
                             });
                         });
                     });
+                    ui.add_enabled_ui(seq, |ui| {
+                        t::switch_row(
+                            ui,
+                            &mut c.wait_jitter_enabled,
+                            "Vary each step's wait (sequence)",
+                        );
+                        ui.add_enabled_ui(c.wait_jitter_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                let w = ui.available_width();
+                                t::number_field(
+                                    ui,
+                                    &mut c.wait_jitter_pct,
+                                    1..=90,
+                                    "% longer or shorter, at random",
+                                    w,
+                                );
+                            });
+                        });
+                    });
                 },
             );
 
@@ -870,6 +975,19 @@ impl VibeApp {
                             t::number_field(ui, &mut c.limit, 1..=10_000_000, "", 90.0);
                         });
                     })
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let w = ui.available_width() - 100.0;
+                    t::segmented(
+                        ui,
+                        &mut c.time_limit_enabled,
+                        &[(false, "No time limit"), (true, "Stop after")],
+                        Some(w),
+                    );
+                    ui.add_enabled_ui(c.time_limit_enabled, |ui| {
+                        t::number_field(ui, &mut c.time_limit_min, 1..=1440, "min", 90.0);
+                    });
                 });
                 ui.add_enabled_ui(c.target != Target::Cursor, |ui| {
                     t::switch_row(ui, &mut c.stop_on_mouse_move, "Stop if I move the mouse");
@@ -911,6 +1029,9 @@ impl VibeApp {
             AskDelete,
             Delete,
             CancelDelete,
+            SetKey,
+            CancelKey,
+            ClearKey,
         }
         let rename_id = egui::Id::unique("profile-rename");
         let mut act = None;
@@ -1022,6 +1143,42 @@ impl VibeApp {
                     );
                 }
             });
+            if self.renaming.is_none() && !self.confirm_delete {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.label(
+                        RichText::new("Start this profile with")
+                            .font(t::regular(13.0))
+                            .color(t::TEXT_SOFT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let key = self
+                            .settings
+                            .profiles
+                            .get(self.settings.active_profile)
+                            .and_then(|p| p.hotkey);
+                        let waiting = self.rebinding == Some(Rebind::Profile);
+                        if key.is_some()
+                            && !waiting
+                            && t::icon_button(ui, Icon::Remove, "Remove this profile's hotkey")
+                                .clicked()
+                        {
+                            act = Some(Act::ClearKey);
+                        }
+                        let label = match (waiting, key) {
+                            (true, _) => "Press a key…".to_owned(),
+                            (false, Some(k)) => k.label(),
+                            (false, None) => "Set a key".to_owned(),
+                        };
+                        if t::key_button(ui, &label, waiting)
+                            .on_hover_text("Press it in any window to start or stop this profile")
+                            .clicked()
+                        {
+                            act = Some(if waiting { Act::CancelKey } else { Act::SetKey });
+                        }
+                    });
+                });
+            }
         });
 
         if act.is_some() {
@@ -1062,6 +1219,12 @@ impl VibeApp {
                 }
             }
             Some(Act::CancelDelete) => self.confirm_delete = false,
+            Some(Act::SetKey) => self.begin_rebind(Rebind::Profile),
+            Some(Act::CancelKey) => self.cancel_rebind(),
+            Some(Act::ClearKey) => {
+                let _ = self.settings.set_profile_hotkey(None);
+                self.status = format!("\"{name}\" has no hotkey now");
+            }
             None => {}
         }
     }
@@ -1270,7 +1433,7 @@ impl VibeApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(6.0);
                             ui.hyperlink_to(
-                                RichText::new("What's new").font(t::regular(13.0)),
+                                RichText::new("Release page").font(t::regular(13.0)),
                                 &release.page_url,
                             );
                             ui.add_space(10.0);
@@ -1292,6 +1455,9 @@ impl VibeApp {
                             }
                         });
                     });
+                    if !release.notes.is_empty() {
+                        release_notes(ui, &release.notes);
+                    }
                 });
             }
             UpdateState::Installing => {
@@ -1368,7 +1534,7 @@ impl VibeApp {
                                 .color(t::TEXT_SOFT),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let waiting = self.rebinding == Some(action);
+                            let waiting = self.rebinding == Some(Rebind::Action(action));
                             let label = if waiting {
                                 "Press a key…".to_owned()
                             } else {
@@ -1376,11 +1542,9 @@ impl VibeApp {
                             };
                             if t::key_button(ui, &label, waiting).clicked() {
                                 if waiting {
-                                    self.rebinding = None;
-                                    hooks::capture_next_key(false);
-                                    self.status = "Hotkey unchanged".into();
+                                    self.cancel_rebind();
                                 } else {
-                                    self.begin_rebind(action);
+                                    self.begin_rebind(Rebind::Action(action));
                                 }
                             }
                         });
@@ -1426,6 +1590,27 @@ impl VibeApp {
                 &mut self.settings.show_overlay,
                 "Show a status badge while running in the background",
             );
+            let before = self.autostart;
+            t::switch_row(
+                ui,
+                &mut self.autostart,
+                "Start with Windows (hidden in the tray)",
+            );
+            if self.autostart != before {
+                match crate::autostart::set(self.autostart) {
+                    Ok(()) => {
+                        self.status = if self.autostart {
+                            "VibeClicker will start with Windows, in the tray".into()
+                        } else {
+                            "VibeClicker won't start with Windows".into()
+                        };
+                    }
+                    Err(e) => {
+                        self.autostart = before;
+                        self.status = format!("Couldn't change start with Windows: {e}");
+                    }
+                }
+            }
         });
 
         if let Some(dir) = settings::data_dir() {
@@ -1448,6 +1633,48 @@ impl VibeApp {
             });
         }
     }
+}
+
+/// "What's new" in the update banner: commit headings with their bullet points.
+fn release_notes(ui: &mut Ui, notes: &[updater::Note]) {
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("WHAT'S NEW")
+            .font(t::semibold(11.0))
+            .color(t::ACCENT_CARD_TEXT),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("release-notes")
+        .max_height(170.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for note in notes {
+                match note {
+                    updater::Note::Heading(h) => {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(h)
+                                .font(t::semibold(13.0))
+                                .color(t::TEXT_STRONG),
+                        );
+                    }
+                    updater::Note::Item(text) => {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("•").font(t::regular(12.5)).color(t::ACCENT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .font(t::regular(12.5))
+                                        .color(t::TEXT_SOFT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                }
+            }
+        });
 }
 
 /// The list of steps shown when "Sequence" is selected in the Where card.
@@ -1617,8 +1844,20 @@ impl eframe::App for VibeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_hook_events();
         self.reap_jobs();
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            if self.hidden {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                ctx.request_repaint();
+            }
+        }
         self.settings.sync_profile();
         self.autosave_settings();
+        let profile_keys = self.settings.profile_hotkeys();
+        if profile_keys != self.active_profile_keys {
+            hooks::set_profile_hotkeys(profile_keys.clone());
+            self.active_profile_keys = profile_keys;
+        }
         if self.settings.hotkeys != self.active_hotkeys {
             self.active_hotkeys = self.settings.hotkeys;
             hooks::set_hotkeys(self.active_hotkeys);
@@ -1637,6 +1876,15 @@ impl eframe::App for VibeApp {
             self.hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.status = "Running in the tray".into();
+        }
+
+        if self.offscreen && !self.hidden && !minimized {
+            self.offscreen = false;
+            // Centre on the monitor; if Windows can't tell which one, fall back
+            // to near the top-left of the main one.
+            let place = ViewportCommand::center_on_screen(ctx)
+                .unwrap_or(ViewportCommand::OuterPosition(egui::pos2(120.0, 80.0)));
+            ctx.send_viewport_cmd(place);
         }
 
         let busy = self.activity().is_some();

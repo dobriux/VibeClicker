@@ -27,20 +27,24 @@ and are kept if you uninstall.
 - **Profiles:** save named Clicker setups ("Spam click", "Reward farm", …) and
   switch between them from the top of the Clicker tab. New, duplicate, rename
   and delete; changes save into the selected profile automatically. F6 runs the
-  selected profile
-- Run until stopped, or stop after N clicks
+  selected profile, and each profile can have its own hotkey (e.g. Ctrl+1) that
+  starts it from any window (press it again, or F6, to stop)
+- Run until stopped, stop after N clicks (or N rounds of a sequence), and/or
+  stop after N minutes
 - Stops automatically if you move the mouse (optional)
 
 **Humanize** (optional, on the Clicker tab)
 - Hold each click for a random time (e.g. 40–90 ms) instead of an instant tap
 - Land each click at a random spot within N px of the fixed spot (or of each
   sequence step)
+- Make each sequence wait up to ±N% longer or shorter, at random
 - Combine with the random interval for clicks that look less robotic
 
 **Tray and status badge**
 - Icon in the notification area: left-click shows the window; right-click for
   start/stop clicking, record, play and quit
 - Minimizing hides the window to the tray (optional)
+- Start with Windows, hidden in the tray (optional, in Settings → Window)
 - While running in the background, a small always-on-top badge shows what is
   going on and which key stops it (optional; it ignores the mouse)
 
@@ -53,6 +57,7 @@ and are kept if you uninstall.
 
 **Auto-update**
 - Checks GitHub releases on start (can be turned off in Settings)
+- Shows what's new in the update before you install it
 - One click downloads the new version, verifies its SHA-256 and restarts into it
   (installed copies run the new installer silently; portable copies swap the exe)
 
@@ -90,7 +95,8 @@ ISCC.exe /DAppVersion=0.1.0 installer\vibeclicker.iss   # writes dist\VibeClicke
 
 ## Releasing
 
-Every push to `main` publishes a release automatically (pushes that only change
+Every push to `main` publishes a release automatically, with release notes
+built from the commit messages since the previous release (pushes that only change
 Markdown files are skipped). The **Release** workflow checks formatting, runs
 clippy and the tests, builds the exe and the installer, and publishes a GitHub
 release with `VibeClicker-Setup.exe`, `VibeClicker.exe` and their `.sha256`

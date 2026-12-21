@@ -62,6 +62,10 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "VibeClicker.exe"; Flags: ig
 Name: "{autoprograms}\VibeClicker"; Filename: "{app}\VibeClicker.exe"
 Name: "{autodesktop}\VibeClicker"; Filename: "{app}\VibeClicker.exe"; Tasks: desktopicon
 
+[Registry]
+; The app adds this value itself when "Start with Windows" is on; remove it on uninstall.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "VibeClicker"; Flags: uninsdeletevalue
+
 [Run]
 ; Normal install: offer to launch at the end.
 Filename: "{app}\VibeClicker.exe"; Description: "{cm:LaunchProgram,VibeClicker}"; Flags: nowait postinstall skipifsilent
