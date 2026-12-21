@@ -108,8 +108,10 @@ pub fn start_recording() {
     STATE.recording.store(true, Ordering::SeqCst);
 }
 
-pub fn recorded_events() -> usize {
-    STATE.capture.lock().unwrap().1.events.len()
+/// (events, clicks) captured so far in the current recording.
+pub fn recorded_stats() -> (usize, usize) {
+    let cap = STATE.capture.lock().unwrap();
+    (cap.1.events.len(), cap.1.clicks())
 }
 
 pub fn stop_recording() -> Recording {

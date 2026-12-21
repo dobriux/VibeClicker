@@ -7,6 +7,7 @@ mod hooks;
 mod input;
 mod recording;
 mod settings;
+mod theme;
 mod updater;
 mod worker;
 
@@ -24,8 +25,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("VibeClicker {}", updater::CURRENT_VERSION))
-            .with_inner_size([460.0, 600.0])
-            .with_min_inner_size([400.0, 480.0]),
+            .with_inner_size([480.0, 780.0])
+            .with_min_inner_size([440.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(

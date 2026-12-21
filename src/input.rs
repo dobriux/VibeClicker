@@ -22,8 +22,6 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    pub const ALL: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
-
     pub fn label(self) -> &'static str {
         match self {
             MouseButton::Left => "Left",
