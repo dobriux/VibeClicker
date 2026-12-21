@@ -19,14 +19,22 @@ and are kept if you uninstall.
 - Left, right or middle button; single click, double click, or **hold** (press and
   keep the button down until stopped)
 - Fixed interval, or a random interval between a min and max (ms)
-- Click where the cursor is, at a fixed spot, or at a random spot inside an area
-  (use **Pick…** / **Pick area…** and click on the screen)
+- Click where the cursor is, at a fixed spot, at a random spot inside an area, or
+  run a **sequence** (use **Pick** and click on the screen to set a spot)
+- **Sequence:** a list of steps clicked in order, then repeated. Each step has
+  its own spot, button, single/double click and wait. Add, re-pick, reorder or
+  remove steps; stop after N rounds or run until stopped
+- **Profiles:** save named Clicker setups ("Spam click", "Reward farm", …) and
+  switch between them from the top of the Clicker tab. New, duplicate, rename
+  and delete; changes save into the selected profile automatically. F6 runs the
+  selected profile
 - Run until stopped, or stop after N clicks
 - Stops automatically if you move the mouse (optional)
 
 **Humanize** (optional, on the Clicker tab)
 - Hold each click for a random time (e.g. 40–90 ms) instead of an instant tap
-- Land each click at a random spot within N px of the fixed spot
+- Land each click at a random spot within N px of the fixed spot (or of each
+  sequence step)
 - Combine with the random interval for clicks that look less robotic
 
 **Tray and status badge**
@@ -37,7 +45,8 @@ and are kept if you uninstall.
   going on and which key stops it (optional; it ignores the mouse)
 
 **Recorder** (F7 to record, F8 to play)
-- Records mouse moves, clicks, drags and scrolling with their timing
+- Records the full mouse path (moves), clicks, drags and scrolling with their
+  timing, and replays them the same way
 - Plays back once, N times, or in a loop, at 0.25×–4× speed, with a pause between repeats
 - Save / load recordings as `.json`; the last recording is kept between runs
 - Stops if you move the mouse (optional); held buttons are always released on stop

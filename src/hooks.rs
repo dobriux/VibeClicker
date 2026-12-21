@@ -32,6 +32,10 @@ pub enum PickPurpose {
     Point,
     AreaCorner1,
     AreaCorner2,
+    /// Move step N of the sequence.
+    Step(usize),
+    /// Add a new step at the picked spot.
+    NewStep,
 }
 
 #[derive(Clone, Copy, Debug)]

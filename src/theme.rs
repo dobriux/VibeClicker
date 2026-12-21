@@ -348,13 +348,40 @@ pub fn number_field<N: egui::emath::Numeric>(
 
 /// Secondary button.
 pub fn ghost_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(regular(13.0)).color(TEXT))
-            .fill(RAISED)
-            .stroke(Stroke::new(1.0, RAISED_BORDER))
-            .corner_radius(8)
-            .min_size(vec2(0.0, 34.0)),
-    )
+    ui.add(ghost(label))
+}
+
+/// The secondary button as a widget, e.g. for a menu button.
+pub fn ghost(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).font(regular(13.0)).color(TEXT))
+        .fill(RAISED)
+        .stroke(Stroke::new(1.0, RAISED_BORDER))
+        .corner_radius(8)
+        .min_size(vec2(0.0, 34.0))
+}
+
+/// A small square button with an icon (move up / down, remove).
+pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 34.0), Sense::click());
+    let enabled = ui.is_enabled();
+    let p = ui.painter();
+    let fill = if enabled && resp.hovered() {
+        HOVER
+    } else {
+        RAISED
+    };
+    p.rect_filled(rect, 7, fill);
+    p.rect_stroke(rect, 7, Stroke::new(1.0, RAISED_BORDER), StrokeKind::Inside);
+    let color = if !enabled {
+        FAINT
+    } else if icon == Icon::Remove && resp.hovered() {
+        DANGER
+    } else {
+        TEXT_DIM
+    };
+    paint_icon(p, icon, rect.center(), 14.0, color);
+    resp.on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,6 +393,10 @@ pub enum Icon {
     Stop,
     Record,
     Download,
+    Sequence,
+    Up,
+    Down,
+    Remove,
 }
 
 pub fn paint_icon(p: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -416,6 +447,29 @@ pub fn paint_icon(p: &egui::Painter, icon: Icon, center: Pos2, size: f32, color:
         }
         Icon::Record => {
             p.circle_filled(center, 6.0 * s, color);
+        }
+        Icon::Sequence => {
+            let pts = [at(4.5, 17.0), at(11.0, 7.0), at(19.5, 15.0)];
+            p.add(Shape::line(pts.to_vec(), stroke));
+            for pt in pts {
+                p.circle_filled(pt, 2.8 * s, color);
+            }
+        }
+        Icon::Up | Icon::Down => {
+            let (a, b) = if icon == Icon::Up {
+                (15.0, 9.0)
+            } else {
+                (9.0, 15.0)
+            };
+            p.add(Shape::line(
+                vec![at(6.0, a), at(12.0, b), at(18.0, a)],
+                Stroke::new(2.0 * s.max(0.75), color),
+            ));
+        }
+        Icon::Remove => {
+            let st = Stroke::new(2.0 * s.max(0.75), color);
+            p.line_segment([at(6.0, 6.0), at(18.0, 18.0)], st);
+            p.line_segment([at(18.0, 6.0), at(6.0, 18.0)], st);
         }
         Icon::Download => {
             let st = Stroke::new(2.2 * s, color);

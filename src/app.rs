@@ -1,6 +1,6 @@
 //! The window: Clicker, Recorder and Settings tabs.
 
-use crate::clicker::{self, ClickKind, Interval, Target};
+use crate::clicker::{self, ClickKind, ClickerConfig, Interval, Step, Target};
 use crate::hooks::{self, HookEvent, PickPurpose};
 use crate::input::MouseButton;
 use crate::keys::{self, Action as KeyAction, Hotkeys};
@@ -48,6 +48,10 @@ pub struct VibeApp {
     /// minimized. Right after `show_window` it still reads as minimized for a
     /// frame or two, and hiding on the state alone would undo the show.
     was_minimized: bool,
+    /// Profile row state: `Some(text)` while renaming.
+    renaming: Option<String>,
+    /// The Delete button was clicked once and waits for confirmation.
+    confirm_delete: bool,
     ctx: egui::Context,
 }
 
@@ -75,6 +79,8 @@ impl VibeApp {
             rebinding: None,
             hidden: false,
             was_minimized: false,
+            renaming: None,
+            confirm_delete: false,
             saved_settings: settings.clone(),
             settings,
             changed_at: None,
@@ -124,10 +130,25 @@ impl VibeApp {
             self.status = "Stop recording first.".into();
             return;
         }
-        self.stop_player();
         let cfg = self.settings.clicker.clone();
+        if cfg.target == Target::Sequence && cfg.sequence.is_empty() {
+            self.tab = Tab::Clicker;
+            self.status = "Add at least one step to the sequence first.".into();
+            return;
+        }
+        self.stop_player();
+        let what = if cfg.target == Target::Sequence {
+            "Running the sequence"
+        } else if cfg.holds() {
+            "Holding"
+        } else {
+            "Clicking"
+        };
+        self.status = format!(
+            "{what}… press {} to stop",
+            self.key_label(KeyAction::Clicker)
+        );
         self.clicker = Some(Job::spawn(&self.ctx, move |p| clicker::run(&cfg, p)));
-        self.status = "Clicking… press F6 to stop".into();
     }
 
     fn toggle_recording(&mut self, from_ui_click: bool) {
@@ -214,6 +235,18 @@ impl VibeApp {
                             c.area = c.area.normalized();
                             self.status = "Picked area".into();
                         }
+                        PickPurpose::Step(i) => {
+                            if let Some(step) = c.sequence.get_mut(i) {
+                                step.x = x;
+                                step.y = y;
+                                self.status = format!("Step {} moved to ({x}, {y})", i + 1);
+                            }
+                        }
+                        PickPurpose::NewStep => {
+                            let step = Step::at(x, y, c.sequence.last());
+                            c.sequence.push(step);
+                            self.status = format!("Added step {} at ({x}, {y})", c.sequence.len());
+                        }
                     }
                 }
             }
@@ -227,6 +260,8 @@ impl VibeApp {
             PickPurpose::Point => "Click the spot to use… (Esc to cancel)",
             PickPurpose::AreaCorner1 => "Click the first corner of the area… (Esc to cancel)",
             PickPurpose::AreaCorner2 => "Now click the opposite corner… (Esc to cancel)",
+            PickPurpose::Step(_) => "Click the new spot for this step… (Esc to cancel)",
+            PickPurpose::NewStep => "Click the spot for the new step… (Esc to cancel)",
         }
         .into();
     }
@@ -279,7 +314,7 @@ impl VibeApp {
             ));
         }
         if let Some(job) = self.clicker.as_ref().filter(|j| j.is_running()) {
-            return Some(if self.settings.clicker.kind == ClickKind::Hold {
+            return Some(if self.settings.clicker.holds() {
                 (t::ACCENT, format!("Holding · {} s", job.count()))
             } else {
                 (t::ACCENT, format!("Clicking · {} clicks", job.count()))
@@ -299,8 +334,10 @@ impl VibeApp {
         };
         tray::set_tooltip(&tip);
         let clicking = self.clicker_running();
-        let what = if self.settings.clicker.kind == ClickKind::Hold {
+        let what = if self.settings.clicker.holds() {
             "holding"
+        } else if self.settings.clicker.target == Target::Sequence {
+            "the sequence"
         } else {
             "clicking"
         };
@@ -528,7 +565,9 @@ impl VibeApp {
         let k_click = self.key_label(KeyAction::Clicker);
         let k_record = self.key_label(KeyAction::Record);
         let k_play = self.key_label(KeyAction::Play);
-        let start_label = if self.settings.clicker.kind == ClickKind::Hold {
+        let start_label = if self.settings.clicker.target == Target::Sequence {
+            "Start sequence"
+        } else if self.settings.clicker.holds() {
             "Start holding"
         } else {
             "Start clicking"
@@ -620,84 +659,106 @@ impl VibeApp {
         let picking = self.picking.is_some();
         let mut pick = None;
 
+        ui.add_enabled_ui(!running && !picking, |ui| self.profile_card(ui));
+
         ui.add_enabled_ui(!running && !picking, |ui| {
             let c = &mut self.settings.clicker;
+            let seq = c.target == Target::Sequence;
+            let hold = c.holds();
 
-            t::card(ui, &t::CARD_PLAIN, Some("Click"), None, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let half = (ui.available_width() - 10.0) / 2.0;
-                    t::segmented(
-                        ui,
-                        &mut c.button,
-                        &[
-                            (MouseButton::Left, "Left"),
-                            (MouseButton::Right, "Right"),
-                            (MouseButton::Middle, "Middle"),
-                        ],
-                        Some(half),
-                    );
-                    t::segmented(
-                        ui,
-                        &mut c.kind,
-                        &[
-                            (ClickKind::Single, "Single"),
-                            (ClickKind::Double, "Double"),
-                            (ClickKind::Hold, "Hold"),
-                        ],
-                        Some(half),
-                    );
+            // A sequence sets button, click type and wait per step, so the
+            // Click and Speed cards are hidden while it is selected.
+            if !seq {
+                t::card(ui, &t::CARD_PLAIN, Some("Click"), None, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let half = (ui.available_width() - 10.0) / 2.0;
+                        t::segmented(
+                            ui,
+                            &mut c.button,
+                            &[
+                                (MouseButton::Left, "Left"),
+                                (MouseButton::Right, "Right"),
+                                (MouseButton::Middle, "Middle"),
+                            ],
+                            Some(half),
+                        );
+                        t::segmented(
+                            ui,
+                            &mut c.kind,
+                            &[
+                                (ClickKind::Single, "Single"),
+                                (ClickKind::Double, "Double"),
+                                (ClickKind::Hold, "Hold"),
+                            ],
+                            Some(half),
+                        );
+                    });
                 });
-            });
+            }
 
             let avg_ms = match c.interval {
                 Interval::Fixed => c.fixed_ms as f64,
                 Interval::Random => (c.random_min_ms + c.random_max_ms) as f64 / 2.0,
             }
             .max(1.0);
-            let hold = c.kind == ClickKind::Hold;
             let rate = if hold {
                 "Not used when holding".to_owned()
             } else {
                 format!("≈ {:.1} clicks / sec", 1000.0 / avg_ms)
             };
             let rate = RichText::new(rate).font(t::regular(12.0)).color(t::MUTED);
-            ui.add_enabled_ui(!hold, |ui| {
-                t::card(ui, &t::CARD_PLAIN, Some("Speed"), Some(rate), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        t::segmented(
-                            ui,
-                            &mut c.interval,
-                            &[(Interval::Fixed, "Fixed"), (Interval::Random, "Random")],
-                            Some(150.0),
-                        );
-                        match c.interval {
-                            Interval::Fixed => {
-                                let w = ui.available_width();
-                                t::number_field(ui, &mut c.fixed_ms, 1..=3_600_000, "ms", w);
+            if !seq {
+                ui.add_enabled_ui(!hold, |ui| {
+                    t::card(ui, &t::CARD_PLAIN, Some("Speed"), Some(rate), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            t::segmented(
+                                ui,
+                                &mut c.interval,
+                                &[(Interval::Fixed, "Fixed"), (Interval::Random, "Random")],
+                                Some(150.0),
+                            );
+                            match c.interval {
+                                Interval::Fixed => {
+                                    let w = ui.available_width();
+                                    t::number_field(ui, &mut c.fixed_ms, 1..=3_600_000, "ms", w);
+                                }
+                                Interval::Random => {
+                                    let w = (ui.available_width() - 40.0) / 2.0;
+                                    t::number_field(
+                                        ui,
+                                        &mut c.random_min_ms,
+                                        1..=3_600_000,
+                                        "ms",
+                                        w,
+                                    );
+                                    ui.label(
+                                        RichText::new("to").font(t::regular(12.0)).color(t::FAINT),
+                                    );
+                                    t::number_field(
+                                        ui,
+                                        &mut c.random_max_ms,
+                                        1..=3_600_000,
+                                        "ms",
+                                        w,
+                                    );
+                                }
                             }
-                            Interval::Random => {
-                                let w = (ui.available_width() - 40.0) / 2.0;
-                                t::number_field(ui, &mut c.random_min_ms, 1..=3_600_000, "ms", w);
-                                ui.label(
-                                    RichText::new("to").font(t::regular(12.0)).color(t::FAINT),
-                                );
-                                t::number_field(ui, &mut c.random_max_ms, 1..=3_600_000, "ms", w);
-                            }
-                        }
-                    });
-                })
-            });
+                        });
+                    })
+                });
+            }
 
             t::card(ui, &t::CARD_PLAIN, Some("Where"), None, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let w = (ui.available_width() - 16.0) / 3.0;
+                    let w = (ui.available_width() - 24.0) / 4.0;
                     for (target, icon, label) in [
                         (Target::Cursor, Icon::Cursor, "At cursor"),
                         (Target::Point, Icon::Crosshair, "Fixed spot"),
-                        (Target::Area, Icon::Area, "Random in area"),
+                        (Target::Area, Icon::Area, "Random area"),
+                        (Target::Sequence, Icon::Sequence, "Sequence"),
                     ] {
                         if t::tile(ui, c.target == target, icon, label, w).clicked() {
                             c.target = target;
@@ -737,6 +798,7 @@ impl VibeApp {
                             coord(ui, "Y2", &mut c.area.y2, w);
                         });
                     }
+                    Target::Sequence => sequence_editor(ui, c, &mut pick),
                 }
             });
 
@@ -762,11 +824,11 @@ impl VibeApp {
                             });
                         });
                     });
-                    ui.add_enabled_ui(c.target == Target::Point, |ui| {
+                    ui.add_enabled_ui(matches!(c.target, Target::Point | Target::Sequence), |ui| {
                         t::switch_row(
                             ui,
                             &mut c.jitter_enabled,
-                            "Vary the spot slightly (fixed spot)",
+                            "Vary the spot slightly (fixed spot, sequence)",
                         );
                         ui.add_enabled_ui(c.jitter_enabled, |ui| {
                             ui.horizontal(|ui| {
@@ -798,7 +860,10 @@ impl VibeApp {
                         t::segmented(
                             ui,
                             &mut c.limit_enabled,
-                            &[(false, "Until stopped"), (true, "Click limit")],
+                            &[
+                                (false, "Until stopped"),
+                                (true, if seq { "Round limit" } else { "Click limit" }),
+                            ],
                             Some(w),
                         );
                         ui.add_enabled_ui(c.limit_enabled, |ui| {
@@ -831,6 +896,173 @@ impl VibeApp {
                     });
                 });
             });
+        }
+    }
+
+    /// Pick, create, duplicate, rename or delete Clicker profiles.
+    fn profile_card(&mut self, ui: &mut Ui) {
+        enum Act {
+            Switch(usize),
+            New,
+            Duplicate,
+            StartRename,
+            SaveRename,
+            CancelRename,
+            AskDelete,
+            Delete,
+            CancelDelete,
+        }
+        let rename_id = egui::Id::unique("profile-rename");
+        let mut act = None;
+        let name = self.settings.profile_name().to_owned();
+        let count = self.settings.profiles.len();
+        let aside = RichText::new(if count == 1 {
+            "Save setups to switch between".to_owned()
+        } else {
+            format!("{count} saved")
+        })
+        .font(t::regular(12.0))
+        .color(t::MUTED);
+
+        t::card(ui, &t::CARD_PLAIN, Some("Profile"), Some(aside), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(text) = &mut self.renaming {
+                    let w = ui.available_width() - 150.0;
+                    let resp = ui.add_sized(
+                        [w, 34.0],
+                        egui::TextEdit::singleline(text)
+                            .id(rename_id)
+                            .font(t::regular(13.5))
+                            .char_limit(40)
+                            .hint_text("Profile name"),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if t::ghost_button(ui, "Save").clicked() || enter {
+                        act = Some(Act::SaveRename);
+                    }
+                    if t::ghost_button(ui, "Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        act = Some(Act::CancelRename);
+                    }
+                } else if self.confirm_delete {
+                    let w = ui.available_width() - 160.0;
+                    ui.add_sized(
+                        [w, 34.0],
+                        egui::Label::new(
+                            RichText::new(format!("Delete \"{name}\"?"))
+                                .font(t::semibold(13.5))
+                                .color(t::DANGER),
+                        )
+                        .truncate(),
+                    );
+                    let delete = egui::Button::new(
+                        RichText::new("Delete").font(t::semibold(13.0)).color(t::BG),
+                    )
+                    .fill(t::DANGER)
+                    .corner_radius(8)
+                    .min_size(vec2(70.0, 34.0));
+                    if ui.add(delete).clicked() {
+                        act = Some(Act::Delete);
+                    }
+                    if t::ghost_button(ui, "Cancel").clicked() {
+                        act = Some(Act::CancelDelete);
+                    }
+                } else {
+                    let w = ui.available_width() - 136.0;
+                    let active = self.settings.active_profile;
+                    egui::ComboBox::from_id_salt("profile-picker")
+                        .width(w)
+                        .height(320.0)
+                        .selected_text(
+                            RichText::new(&name)
+                                .font(t::semibold(13.5))
+                                .color(t::TEXT_STRONG),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, p) in self.settings.profiles.iter().enumerate() {
+                                let label = RichText::new(&p.name).font(t::regular(13.5));
+                                if ui
+                                    .add(egui::Button::selectable(i == active, label))
+                                    .clicked()
+                                {
+                                    act = Some(Act::Switch(i));
+                                }
+                            }
+                        });
+                    if t::ghost_button(ui, "New")
+                        .on_hover_text("New profile with default settings")
+                        .clicked()
+                    {
+                        act = Some(Act::New);
+                    }
+                    egui::containers::menu::MenuButton::from_button(t::ghost("More")).ui(
+                        ui,
+                        |ui| {
+                            if ui.button("Duplicate").clicked() {
+                                act = Some(Act::Duplicate);
+                                ui.close();
+                            }
+                            if ui.button("Rename…").clicked() {
+                                act = Some(Act::StartRename);
+                                ui.close();
+                            }
+                            ui.add_enabled_ui(count > 1, |ui| {
+                                if ui
+                                    .button("Delete…")
+                                    .on_disabled_hover_text("The last profile can't be deleted")
+                                    .clicked()
+                                {
+                                    act = Some(Act::AskDelete);
+                                    ui.close();
+                                }
+                            });
+                        },
+                    );
+                }
+            });
+        });
+
+        if act.is_some() {
+            ui.ctx().request_repaint();
+        }
+        match act {
+            Some(Act::Switch(i)) => {
+                self.settings.switch_profile(i);
+                self.status = format!("Profile \"{}\"", self.settings.profile_name());
+            }
+            Some(Act::New) => {
+                self.settings.new_profile();
+                self.status = format!("Created \"{}\"", self.settings.profile_name());
+            }
+            Some(Act::Duplicate) => {
+                self.settings.duplicate_profile();
+                self.status = format!("Created \"{}\"", self.settings.profile_name());
+            }
+            Some(Act::StartRename) => {
+                self.renaming = Some(name);
+                ui.memory_mut(|m| m.request_focus(rename_id));
+            }
+            Some(Act::SaveRename) => {
+                if let Some(text) = self.renaming.take() {
+                    self.settings.rename_profile(&text);
+                    self.status = format!("Renamed to \"{}\"", self.settings.profile_name());
+                }
+            }
+            Some(Act::CancelRename) => self.renaming = None,
+            Some(Act::AskDelete) => self.confirm_delete = true,
+            Some(Act::Delete) => {
+                self.confirm_delete = false;
+                if self.settings.delete_profile() {
+                    self.status = format!(
+                        "Deleted \"{name}\"; now on \"{}\"",
+                        self.settings.profile_name()
+                    );
+                }
+            }
+            Some(Act::CancelDelete) => self.confirm_delete = false,
+            None => {}
         }
     }
 
@@ -1218,6 +1450,120 @@ impl VibeApp {
     }
 }
 
+/// The list of steps shown when "Sequence" is selected in the Where card.
+fn sequence_editor(ui: &mut Ui, c: &mut ClickerConfig, pick: &mut Option<PickPurpose>) {
+    enum Edit {
+        Up(usize),
+        Down(usize),
+        Remove(usize),
+    }
+    let mut edit = None;
+    let n = c.sequence.len();
+    if n == 0 {
+        ui.label(
+            RichText::new(
+                "No steps yet. Add a step, then click its spot on screen. \
+                 Steps run top to bottom, then start over.",
+            )
+            .font(t::regular(12.5))
+            .color(t::MUTED),
+        );
+    }
+    for (i, step) in c.sequence.iter_mut().enumerate() {
+        Frame::new()
+            .fill(t::WELL)
+            .stroke(egui::Stroke::new(1.0, t::CARD_BORDER))
+            .corner_radius(8)
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [20.0, 34.0],
+                        egui::Label::new(
+                            RichText::new((i + 1).to_string())
+                                .font(t::semibold(13.5))
+                                .color(t::ACCENT),
+                        ),
+                    );
+                    let w =
+                        ((ui.available_width() - 52.0 - 3.0 * 28.0 - 5.0 * 6.0) / 2.0).max(56.0);
+                    coord(ui, "X", &mut step.x, w);
+                    coord(ui, "Y", &mut step.y, w);
+                    if t::ghost_button(ui, "Pick")
+                        .on_hover_text("Click the spot on screen")
+                        .clicked()
+                    {
+                        *pick = Some(PickPurpose::Step(i));
+                    }
+                    ui.add_enabled_ui(i > 0, |ui| {
+                        if t::icon_button(ui, Icon::Up, "Move up").clicked() {
+                            edit = Some(Edit::Up(i));
+                        }
+                    });
+                    ui.add_enabled_ui(i + 1 < n, |ui| {
+                        if t::icon_button(ui, Icon::Down, "Move down").clicked() {
+                            edit = Some(Edit::Down(i));
+                        }
+                    });
+                    if t::icon_button(ui, Icon::Remove, "Remove step").clicked() {
+                        edit = Some(Edit::Remove(i));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0);
+                    let w = ui.available_width() - 12.0;
+                    t::segmented(
+                        ui,
+                        &mut step.button,
+                        &[
+                            (MouseButton::Left, "Left"),
+                            (MouseButton::Right, "Right"),
+                            (MouseButton::Middle, "Mid"),
+                        ],
+                        Some(w * 0.40),
+                    );
+                    t::segmented(
+                        ui,
+                        &mut step.double,
+                        &[(false, "1×"), (true, "2×")],
+                        Some(w * 0.22),
+                    );
+                    t::number_field(ui, &mut step.wait_ms, 1..=3_600_000, "ms wait", w * 0.38);
+                });
+            });
+    }
+    match edit {
+        Some(Edit::Up(i)) => c.sequence.swap(i, i - 1),
+        Some(Edit::Down(i)) => c.sequence.swap(i, i + 1),
+        Some(Edit::Remove(i)) => {
+            c.sequence.remove(i);
+        }
+        None => {}
+    }
+    ui.horizontal(|ui| {
+        if t::ghost_button(ui, "+ Add step")
+            .on_hover_text("Then click the spot on screen")
+            .clicked()
+        {
+            *pick = Some(PickPurpose::NewStep);
+        }
+        if !c.sequence.is_empty() {
+            let round_ms: u64 = c.sequence.iter().map(|s| s.wait_ms).sum();
+            let steps = c.sequence.len();
+            ui.label(
+                RichText::new(format!(
+                    "{steps} step{} · one round ≈ {:.1} s",
+                    if steps == 1 { "" } else { "s" },
+                    round_ms as f64 / 1000.0
+                ))
+                .font(t::regular(12.0))
+                .color(t::MUTED),
+            );
+        }
+    });
+}
+
 fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1271,6 +1617,7 @@ impl eframe::App for VibeApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_hook_events();
         self.reap_jobs();
+        self.settings.sync_profile();
         self.autosave_settings();
         if self.settings.hotkeys != self.active_hotkeys {
             self.active_hotkeys = self.settings.hotkeys;
@@ -1351,6 +1698,7 @@ impl eframe::App for VibeApp {
         if self.recording_since.is_some() {
             self.toggle_recording(false);
         }
+        self.settings.sync_profile();
         self.settings.save();
         tray::remove();
     }

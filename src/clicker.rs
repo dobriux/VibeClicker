@@ -29,6 +29,41 @@ pub enum Target {
     Point,
     /// Click a random spot inside a rectangle.
     Area,
+    /// Click a list of spots in order, each with its own button and wait.
+    Sequence,
+}
+
+/// One click in a sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    pub x: i32,
+    pub y: i32,
+    pub button: MouseButton,
+    pub double: bool,
+    /// Pause after this click before the next step.
+    pub wait_ms: u64,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            button: MouseButton::Left,
+            double: false,
+            wait_ms: 500,
+        }
+    }
+}
+
+impl Step {
+    /// A new step at (x, y) that copies the button and wait of `like`, so
+    /// building a list of similar steps needs no retyping.
+    pub fn at(x: i32, y: i32, like: Option<&Step>) -> Self {
+        let base = like.copied().unwrap_or_default();
+        Self { x, y, ..base }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +107,7 @@ pub struct ClickerConfig {
     pub area: Rect,
     /// Stop after `limit` clicks instead of running until stopped.
     pub limit_enabled: bool,
+    /// Clicks, or whole rounds through the list for a sequence.
     pub limit: u64,
     pub stop_on_mouse_move: bool,
     /// Humanize: land each click at a random spot within `jitter_px` of the fixed spot.
@@ -81,6 +117,7 @@ pub struct ClickerConfig {
     pub hold_random: bool,
     pub hold_min_ms: u64,
     pub hold_max_ms: u64,
+    pub sequence: Vec<Step>,
     /// Settings from before v0.1.5 had `"double_click": true` instead of `kind`.
     /// Read only; see [`ClickerConfig::migrate`].
     #[serde(rename = "double_click", skip_serializing)]
@@ -112,6 +149,7 @@ impl Default for ClickerConfig {
             hold_random: false,
             hold_min_ms: 40,
             hold_max_ms: 90,
+            sequence: Vec::new(),
             legacy_double_click: false,
         }
     }
@@ -145,7 +183,23 @@ impl ClickerConfig {
             Target::Point if self.jitter_enabled => Some(jitter(self.point, self.jitter_px)),
             Target::Point => Some(self.point),
             Target::Area => Some(self.area.random_point()),
+            // Each step has its own spot; see `run_sequence`.
+            Target::Sequence => None,
         }
+    }
+
+    /// Where to click for `step`, with the Humanize offset if it is on.
+    pub fn step_target(&self, step: &Step) -> (i32, i32) {
+        if self.jitter_enabled {
+            jitter((step.x, step.y), self.jitter_px)
+        } else {
+            (step.x, step.y)
+        }
+    }
+
+    /// Whether Hold mode applies (a sequence always clicks).
+    pub fn holds(&self) -> bool {
+        self.kind == ClickKind::Hold && self.target != Target::Sequence
     }
 
     /// How long to keep the button down for one click.
@@ -184,13 +238,17 @@ fn press(button: input::MouseButton, hold: Duration) {
 }
 
 fn click_once(cfg: &ClickerConfig) {
-    press(cfg.button, cfg.hold_time());
-    if cfg.kind == ClickKind::Double {
+    click_with(cfg, cfg.button, cfg.kind == ClickKind::Double);
+}
+
+fn click_with(cfg: &ClickerConfig, button: MouseButton, double: bool) {
+    press(button, cfg.hold_time());
+    if double {
         if cfg.hold_random {
             // A human double-click has a short, uneven gap.
             std::thread::sleep(Duration::from_millis(rand::random_range(45..=110)));
         }
-        press(cfg.button, cfg.hold_time());
+        press(button, cfg.hold_time());
     }
 }
 
@@ -224,8 +282,62 @@ fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
 }
 
 /// Runs on a worker thread until done or `progress.stop` is set.
+/// Sequence mode: click each step in order, wait, and start over.
+fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
+    if cfg.sequence.is_empty() {
+        progress.finish("Add at least one step to the sequence first.");
+        return;
+    }
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    let mut clicks: u64 = 0;
+    let mut rounds: u64 = 0;
+    let mut placed_at: Option<(i32, i32)> = None;
+    let mut next_click = Instant::now();
+    loop {
+        if cfg.limit_enabled && rounds >= cfg.limit {
+            progress.finish(&format!(
+                "Done: {rounds} round{} ({clicks} clicks).",
+                plural(rounds)
+            ));
+            return;
+        }
+        for step in &cfg.sequence {
+            if !sleep_until(next_click, &progress.stop) {
+                progress.finish(&format!(
+                    "Stopped after {rounds} full round{} ({clicks} clicks).",
+                    plural(rounds)
+                ));
+                return;
+            }
+            if cfg.stop_on_mouse_move
+                && let Some(p) = placed_at
+                && input::distance(input::cursor_pos(), p) > MOVE_TOLERANCE_PX
+            {
+                progress.finish(&format!(
+                    "Stopped after {clicks} clicks: you moved the mouse."
+                ));
+                return;
+            }
+            let (x, y) = cfg.step_target(step);
+            input::move_to(x, y);
+            placed_at = Some((x, y));
+            click_with(cfg, step.button, step.double);
+            clicks += 1;
+            progress.count.store(clicks, Ordering::Relaxed);
+            progress.repaint();
+            next_click =
+                (next_click + Duration::from_millis(step.wait_ms.max(1))).max(Instant::now());
+        }
+        rounds += 1;
+    }
+}
+
 pub fn run(cfg: &ClickerConfig, progress: &Progress) {
-    if cfg.kind == ClickKind::Hold {
+    if cfg.target == Target::Sequence {
+        run_sequence(cfg, progress);
+        return;
+    }
+    if cfg.holds() {
         run_hold(cfg, progress);
         return;
     }
@@ -283,6 +395,48 @@ mod tests {
             let d = cfg.next_delay().as_millis();
             assert!((80..=150).contains(&d), "{d}");
         }
+    }
+
+    #[test]
+    fn new_step_copies_button_and_wait() {
+        let first = Step {
+            x: 1,
+            y: 2,
+            button: MouseButton::Right,
+            double: true,
+            wait_ms: 1200,
+        };
+        let next = Step::at(50, 60, Some(&first));
+        assert_eq!((next.x, next.y), (50, 60));
+        assert_eq!(next.button, MouseButton::Right);
+        assert!(next.double);
+        assert_eq!(next.wait_ms, 1200);
+        assert_eq!(Step::at(5, 6, None).wait_ms, Step::default().wait_ms);
+    }
+
+    #[test]
+    fn sequence_never_holds_and_jitters_each_step() {
+        let mut cfg = ClickerConfig {
+            target: Target::Sequence,
+            kind: ClickKind::Hold,
+            ..Default::default()
+        };
+        assert!(!cfg.holds());
+        let step = Step::at(300, 400, None);
+        assert_eq!(cfg.step_target(&step), (300, 400));
+        cfg.jitter_enabled = true;
+        cfg.jitter_px = 3;
+        for _ in 0..500 {
+            let p = cfg.step_target(&step);
+            assert!(input::distance(p, (300, 400)) <= 3.75, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn old_settings_without_sequence_load() {
+        let cfg: ClickerConfig = serde_json::from_str(r#"{"target": "Point"}"#).unwrap();
+        assert!(cfg.sequence.is_empty());
+        assert_eq!(cfg.target, Target::Point);
     }
 
     #[test]
