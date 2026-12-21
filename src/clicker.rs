@@ -81,6 +81,10 @@ pub struct ClickerConfig {
     pub hold_random: bool,
     pub hold_min_ms: u64,
     pub hold_max_ms: u64,
+    /// Settings from before v0.1.5 had `"double_click": true` instead of `kind`.
+    /// Read only; see [`ClickerConfig::migrate`].
+    #[serde(rename = "double_click", skip_serializing)]
+    legacy_double_click: bool,
 }
 
 impl Default for ClickerConfig {
@@ -108,11 +112,19 @@ impl Default for ClickerConfig {
             hold_random: false,
             hold_min_ms: 40,
             hold_max_ms: 90,
+            legacy_double_click: false,
         }
     }
 }
 
 impl ClickerConfig {
+    /// Carry settings saved by older versions over to the current fields.
+    pub fn migrate(&mut self) {
+        if std::mem::take(&mut self.legacy_double_click) && self.kind == ClickKind::Single {
+            self.kind = ClickKind::Double;
+        }
+    }
+
     pub fn next_delay(&self) -> Duration {
         let ms = match self.interval {
             Interval::Fixed => self.fixed_ms,

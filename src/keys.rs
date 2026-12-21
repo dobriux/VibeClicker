@@ -82,9 +82,87 @@ impl Hotkeys {
         }
     }
 
+    /// Bind `key` to `action`. If another action already uses `key`, it gets
+    /// `action`'s old key instead (the two swap); that action and its new key
+    /// are returned.
+    pub fn rebind(&mut self, action: Action, key: Hotkey) -> Option<(Action, Hotkey)> {
+        let old = self.get(action);
+        let swapped = self.action_for(key).filter(|other| *other != action);
+        if let Some(other) = swapped {
+            self.set(other, old);
+        }
+        self.set(action, key);
+        swapped.map(|other| (other, old))
+    }
+
     /// The action bound to this exact key combination, if any.
     pub fn action_for(&self, key: Hotkey) -> Option<Action> {
         Action::ALL.into_iter().find(|a| self.get(*a) == key)
+    }
+}
+
+/// What the keyboard hook should do with one key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// Let the key through to other apps.
+    Pass,
+    /// Hide it from other apps (the key-up or auto-repeat of a key we handled).
+    Swallow,
+    /// A hotkey was pressed (swallowed).
+    Hotkey(Action),
+    /// The key pressed while rebinding (swallowed); `None` = cancelled with Esc.
+    Captured(Option<Hotkey>),
+    /// Esc while picking a spot on screen (passed through).
+    PickCancelled,
+}
+
+impl KeyOutcome {
+    pub fn swallow(self) -> bool {
+        !matches!(self, KeyOutcome::Pass | KeyOutcome::PickCancelled)
+    }
+}
+
+/// The keyboard hook's decisions, free of Win32 so they can be tested.
+#[derive(Debug, Default)]
+pub struct KeyFilter {
+    /// The next key press is captured for rebinding.
+    pub capturing: bool,
+    /// Key whose auto-repeat and key-up we hide, because we used its press. 0 = none.
+    swallow_vk: u16,
+}
+
+impl KeyFilter {
+    /// `key` is the key with the modifiers held at the time; `picking` is
+    /// whether a "pick a spot" is in progress.
+    pub fn on_key(&mut self, down: bool, key: Hotkey, picking: bool, keys: &Hotkeys) -> KeyOutcome {
+        if !down {
+            if self.swallow_vk == key.vk {
+                self.swallow_vk = 0;
+                return KeyOutcome::Swallow;
+            }
+            return KeyOutcome::Pass;
+        }
+        if is_modifier(key.vk) {
+            return KeyOutcome::Pass;
+        }
+        if self.swallow_vk == key.vk {
+            return KeyOutcome::Swallow; // auto-repeat
+        }
+        if self.capturing {
+            self.capturing = false;
+            self.swallow_vk = key.vk;
+            return KeyOutcome::Captured((key.vk != VK_ESCAPE).then_some(key));
+        }
+        if key.vk == VK_ESCAPE && picking {
+            return KeyOutcome::PickCancelled;
+        }
+        match keys.action_for(key) {
+            Some(action) => {
+                self.swallow_vk = key.vk;
+                KeyOutcome::Hotkey(action)
+            }
+            None => KeyOutcome::Pass,
+        }
     }
 }
 
@@ -201,6 +279,111 @@ mod tests {
         assert!(is_modifier(0x10));
         assert!(is_modifier(0xA2)); // left ctrl
         assert!(!is_modifier(VK_F6));
+    }
+
+    const CTRL_F7: Hotkey = Hotkey {
+        vk: VK_F7,
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+
+    #[test]
+    fn rebind_to_free_key() {
+        let mut keys = Hotkeys::default();
+        assert_eq!(keys.rebind(Action::Clicker, CTRL_F7), None);
+        assert_eq!(keys.clicker, CTRL_F7);
+        assert_eq!(keys.record, Hotkey::plain(VK_F7));
+        assert_eq!(keys.play, Hotkey::plain(VK_F8));
+    }
+
+    #[test]
+    fn rebind_to_used_key_swaps() {
+        let mut keys = Hotkeys::default();
+        let swapped = keys.rebind(Action::Clicker, Hotkey::plain(VK_F8));
+        assert_eq!(swapped, Some((Action::Play, Hotkey::plain(VK_F6))));
+        assert_eq!(keys.clicker, Hotkey::plain(VK_F8));
+        assert_eq!(keys.play, Hotkey::plain(VK_F6));
+        assert_eq!(keys.record, Hotkey::plain(VK_F7));
+    }
+
+    #[test]
+    fn rebind_to_own_key_changes_nothing() {
+        let mut keys = Hotkeys::default();
+        assert_eq!(keys.rebind(Action::Record, Hotkey::plain(VK_F7)), None);
+        assert_eq!(keys, Hotkeys::default());
+    }
+
+    fn press(f: &mut KeyFilter, key: Hotkey, picking: bool) -> KeyOutcome {
+        f.on_key(true, key, picking, &Hotkeys::default())
+    }
+
+    fn release(f: &mut KeyFilter, key: Hotkey) -> KeyOutcome {
+        f.on_key(false, key, false, &Hotkeys::default())
+    }
+
+    #[test]
+    fn hotkey_fires_once_and_hides_repeat_and_release() {
+        let mut f = KeyFilter::default();
+        let f6 = Hotkey::plain(VK_F6);
+        assert_eq!(
+            press(&mut f, f6, false),
+            KeyOutcome::Hotkey(Action::Clicker)
+        );
+        // Holding the key auto-repeats: no second toggle.
+        assert_eq!(press(&mut f, f6, false), KeyOutcome::Swallow);
+        assert_eq!(release(&mut f, f6), KeyOutcome::Swallow);
+        // Next press works again.
+        assert_eq!(
+            press(&mut f, f6, false),
+            KeyOutcome::Hotkey(Action::Clicker)
+        );
+    }
+
+    #[test]
+    fn other_keys_and_modified_hotkeys_pass_through() {
+        let mut f = KeyFilter::default();
+        let a = Hotkey::plain(0x41);
+        assert_eq!(press(&mut f, a, false), KeyOutcome::Pass);
+        assert_eq!(release(&mut f, a), KeyOutcome::Pass);
+        assert_eq!(press(&mut f, CTRL_F7, false), KeyOutcome::Pass);
+        assert_eq!(press(&mut f, Hotkey::plain(0xA2), false), KeyOutcome::Pass); // ctrl
+        assert!(!KeyOutcome::Pass.swallow());
+    }
+
+    #[test]
+    fn capture_takes_next_key_with_modifiers() {
+        let mut f = KeyFilter {
+            capturing: true,
+            ..Default::default()
+        };
+        // A bare modifier is not captured; wait for the real key.
+        assert_eq!(press(&mut f, Hotkey::plain(0xA2), false), KeyOutcome::Pass);
+        // F6 is a hotkey, but while capturing it is captured instead.
+        let ctrl_f6 = Hotkey {
+            ctrl: true,
+            ..Hotkey::plain(VK_F6)
+        };
+        assert_eq!(
+            press(&mut f, ctrl_f6, false),
+            KeyOutcome::Captured(Some(ctrl_f6))
+        );
+        assert!(!f.capturing);
+        assert_eq!(release(&mut f, ctrl_f6), KeyOutcome::Swallow);
+    }
+
+    #[test]
+    fn escape_cancels_capture_or_pick() {
+        let mut f = KeyFilter {
+            capturing: true,
+            ..Default::default()
+        };
+        let esc = Hotkey::plain(VK_ESCAPE);
+        assert_eq!(press(&mut f, esc, false), KeyOutcome::Captured(None));
+        release(&mut f, esc);
+        assert_eq!(press(&mut f, esc, true), KeyOutcome::PickCancelled);
+        assert!(!KeyOutcome::PickCancelled.swallow());
+        assert_eq!(press(&mut f, esc, false), KeyOutcome::Pass);
     }
 
     #[test]

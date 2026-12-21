@@ -7,10 +7,10 @@
 //! * "pick a point on screen" (the picking click is swallowed).
 
 use crate::input::{MAGIC, MouseButton};
-use crate::keys::{self, Hotkey, Hotkeys};
+use crate::keys::{Hotkey, Hotkeys, KeyFilter, KeyOutcome};
 use crate::recording::{Action, Event, Recording};
 use crate::tray::TrayCommand;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -36,7 +36,7 @@ pub enum PickPurpose {
 
 #[derive(Clone, Copy, Debug)]
 pub enum HookEvent {
-    Hotkey(keys::Action),
+    Hotkey(crate::keys::Action),
     /// The user pressed a key while rebinding a hotkey (`None` = cancelled with Esc).
     KeyCaptured(Option<Hotkey>),
     Tray(TrayCommand),
@@ -52,10 +52,7 @@ struct State {
     pick: Mutex<Option<PickPurpose>>,
     swallow_left_up: AtomicBool,
     hotkeys: Mutex<Hotkeys>,
-    capturing_key: AtomicBool,
-    /// Key whose key-up we swallow (it was a hotkey or a captured key);
-    /// also used to ignore key auto-repeat. 0 = none.
-    swallow_key_up: AtomicU16,
+    keys: Mutex<KeyFilter>,
 }
 
 static STATE: LazyLock<State> = LazyLock::new(|| State {
@@ -66,12 +63,11 @@ static STATE: LazyLock<State> = LazyLock::new(|| State {
     pick: Mutex::new(None),
     swallow_left_up: AtomicBool::new(false),
     hotkeys: Mutex::new(Hotkeys {
-        clicker: Hotkey::plain(keys::VK_F6),
-        record: Hotkey::plain(keys::VK_F7),
-        play: Hotkey::plain(keys::VK_F8),
+        clicker: Hotkey::plain(crate::keys::VK_F6),
+        record: Hotkey::plain(crate::keys::VK_F7),
+        play: Hotkey::plain(crate::keys::VK_F8),
     }),
-    capturing_key: AtomicBool::new(false),
-    swallow_key_up: AtomicU16::new(0),
+    keys: Mutex::new(KeyFilter::default()),
 });
 
 pub(crate) fn emit(ev: HookEvent) {
@@ -114,7 +110,7 @@ pub fn set_hotkeys(keys: Hotkeys) {
 /// The next key press (with modifiers) is reported as `HookEvent::KeyCaptured`
 /// instead of reaching other apps or triggering hotkeys.
 pub fn capture_next_key(on: bool) {
-    STATE.capturing_key.store(on, Ordering::SeqCst);
+    STATE.keys.lock().unwrap().capturing = on;
 }
 
 pub fn set_repaint_context(ctx: &egui::Context) {
@@ -225,49 +221,35 @@ fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
 }
 
-/// Returns `true` to swallow the key event.
+/// Returns `true` to swallow the key event. The decisions live in
+/// [`KeyFilter`]; this only gathers the Win32 state and sends events.
 fn on_key(msg: u32, vk: u16) -> bool {
-    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-
-    if is_up {
-        return STATE
-            .swallow_key_up
-            .compare_exchange(vk, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-    }
-    if !is_down || keys::is_modifier(vk) {
+    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if !down && msg != WM_KEYUP && msg != WM_SYSKEYUP {
         return false;
     }
-    // Auto-repeat of a key we already handled.
-    if STATE.swallow_key_up.load(Ordering::SeqCst) == vk {
-        return true;
-    }
-
-    if vk == keys::VK_ESCAPE && STATE.pick.lock().unwrap().take().is_some() {
-        emit(HookEvent::PickCancelled);
-        return false;
-    }
-
-    let combo = Hotkey {
+    let key = Hotkey {
         vk,
         ctrl: held(VK_CONTROL),
         shift: held(VK_SHIFT),
         alt: held(VK_MENU),
     };
-
-    if STATE.capturing_key.swap(false, Ordering::SeqCst) {
-        STATE.swallow_key_up.store(vk, Ordering::SeqCst);
-        let captured = (vk != keys::VK_ESCAPE).then_some(combo);
-        emit(HookEvent::KeyCaptured(captured));
-        return true;
+    let picking = STATE.pick.lock().unwrap().is_some();
+    let hotkeys = *STATE.hotkeys.lock().unwrap();
+    let outcome = STATE
+        .keys
+        .lock()
+        .unwrap()
+        .on_key(down, key, picking, &hotkeys);
+    match outcome {
+        KeyOutcome::Hotkey(action) => emit(HookEvent::Hotkey(action)),
+        KeyOutcome::Captured(key) => emit(HookEvent::KeyCaptured(key)),
+        KeyOutcome::PickCancelled => {
+            if STATE.pick.lock().unwrap().take().is_some() {
+                emit(HookEvent::PickCancelled);
+            }
+        }
+        KeyOutcome::Pass | KeyOutcome::Swallow => {}
     }
-
-    let action = STATE.hotkeys.lock().unwrap().action_for(combo);
-    if let Some(action) = action {
-        STATE.swallow_key_up.store(vk, Ordering::SeqCst);
-        emit(HookEvent::Hotkey(action));
-        return true;
-    }
-    false
+    outcome.swallow()
 }

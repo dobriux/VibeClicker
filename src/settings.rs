@@ -50,8 +50,14 @@ impl Settings {
     pub fn load() -> Self {
         Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| Self::from_json(&s))
             .unwrap_or_default()
+    }
+
+    fn from_json(json: &str) -> Option<Self> {
+        let mut s: Self = serde_json::from_str(json).ok()?;
+        s.clicker.migrate();
+        Some(s)
     }
 
     pub fn save(&self) {
@@ -64,11 +70,36 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clicker::ClickKind;
 
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"check_updates_on_start": false}"#).unwrap();
         assert!(!s.check_updates_on_start);
         assert_eq!(s.clicker, ClickerConfig::default());
+    }
+
+    #[test]
+    fn old_double_click_setting_becomes_double() {
+        let old = r#"{"clicker": {"button": "Left", "double_click": true, "fixed_ms": 250}}"#;
+        let s = Settings::from_json(old).unwrap();
+        assert_eq!(s.clicker.kind, ClickKind::Double);
+        assert_eq!(s.clicker.fixed_ms, 250);
+
+        let off = r#"{"clicker": {"double_click": false}}"#;
+        assert_eq!(
+            Settings::from_json(off).unwrap().clicker.kind,
+            ClickKind::Single
+        );
+    }
+
+    #[test]
+    fn saved_settings_round_trip_without_old_field() {
+        let mut s = Settings::default();
+        s.clicker.kind = ClickKind::Hold;
+        s.hotkeys.play.ctrl = true;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("double_click"));
+        assert_eq!(Settings::from_json(&json).unwrap(), s);
     }
 }

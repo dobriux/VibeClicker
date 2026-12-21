@@ -244,22 +244,16 @@ impl VibeApp {
             self.status = "Hotkey unchanged".into();
             return;
         };
-        let keys = &mut self.settings.hotkeys;
-        // Already used by another action? Swap the two.
-        if let Some(other) = keys.action_for(key).filter(|o| *o != action) {
-            let old = keys.get(action);
-            keys.set(other, old);
-            self.status = format!(
+        self.status = match self.settings.hotkeys.rebind(action, key) {
+            Some((other, moved_to)) => format!(
                 "{} is now \"{}\"; \"{}\" moved to {}",
                 key.label(),
                 action.describe(),
                 other.describe(),
-                old.label()
-            );
-        } else {
-            self.status = format!("{} is now \"{}\"", key.label(), action.describe());
-        }
-        keys.set(action, key);
+                moved_to.label()
+            ),
+            None => format!("{} is now \"{}\"", key.label(), action.describe()),
+        };
     }
 
     fn show_window(&mut self) {
