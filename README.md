@@ -1,6 +1,17 @@
 # VibeClicker
 
-Auto clicker and mouse recorder for Windows. One small `.exe`, no installer.
+Auto clicker and mouse recorder for Windows.
+
+## Download
+
+From the [latest release](https://github.com/dobriux/VibeClicker/releases/latest):
+
+- **VibeClicker-Setup.exe** (recommended): installs for your user only (no admin
+  rights), adds a Start menu entry and an uninstaller in Windows Settings.
+- **VibeClicker.exe**: portable, runs from anywhere, nothing to install.
+
+Both update themselves. Settings and recordings live in `%APPDATA%\\VibeClicker`
+and are kept if you uninstall.
 
 ## Features
 
@@ -20,7 +31,8 @@ Auto clicker and mouse recorder for Windows. One small `.exe`, no installer.
 
 **Auto-update**
 - Checks GitHub releases on start (can be turned off in Settings)
-- One click downloads the new version, verifies its SHA-256, replaces the exe and restarts
+- One click downloads the new version, verifies its SHA-256 and restarts into it
+  (installed copies run the new installer silently; portable copies swap the exe)
 
 ## Hotkeys
 
@@ -43,14 +55,20 @@ cargo build --release
 cargo test
 ```
 
-The release exe is `target/release/vibeclicker.exe`.
+The release exe is `target/release/vibeclicker.exe`. The installer script is
+`installer/vibeclicker.iss` ([Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+ISCC.exe /DAppVersion=0.1.0 installer\vibeclicker.iss   # writes dist\VibeClicker-Setup.exe
+```
 
 ## Releasing
 
 Every push to `main` publishes a release automatically (pushes that only change
 Markdown files are skipped). The **Release** workflow checks formatting, runs
-clippy and the tests, builds the exe and publishes a GitHub release with
-`VibeClicker.exe` and `VibeClicker.exe.sha256`. Running copies of the app
+clippy and the tests, builds the exe and the installer, and publishes a GitHub
+release with `VibeClicker-Setup.exe`, `VibeClicker.exe` and their `.sha256`
+files. Running copies of the app
 offer the update on their next start.
 
 Versions are `MAJOR.MINOR` from `Cargo.toml` plus the workflow run number, so

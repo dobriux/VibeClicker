@@ -1,8 +1,14 @@
 //! Self-update from GitHub releases.
 //!
-//! The release workflow publishes `VibeClicker.exe` and `VibeClicker.exe.sha256`
-//! to a GitHub release tagged `vX.Y.Z`. The app compares that tag with its own
-//! version, downloads the exe, checks the SHA-256, swaps itself out and restarts.
+//! The release workflow publishes `VibeClicker.exe` (portable) and
+//! `VibeClicker-Setup.exe` (installer), each with a `.sha256` file, to a GitHub
+//! release tagged `vX.Y.Z`. The app compares that tag with its own version.
+//!
+//! * Installed copy (the installer's uninstaller sits next to the exe): download
+//!   the new installer, verify it and run it silently. It closes the app,
+//!   upgrades it (so Windows "Installed apps" shows the right version) and
+//!   starts it again.
+//! * Portable copy: download the new exe, verify it, swap it in and restart.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -12,6 +18,8 @@ pub const REPO: &str = "dobriux/VibeClicker";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXE_ASSET: &str = "VibeClicker.exe";
 const SHA_ASSET: &str = "VibeClicker.exe.sha256";
+const SETUP_ASSET: &str = "VibeClicker-Setup.exe";
+const SETUP_SHA_ASSET: &str = "VibeClicker-Setup.exe.sha256";
 const USER_AGENT: &str = concat!("VibeClicker-updater/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +28,8 @@ pub struct Release {
     pub page_url: String,
     exe_url: String,
     sha_url: String,
+    /// Installer and its checksum, if the release has them.
+    setup: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +73,7 @@ fn parse_release(gh: GhRelease) -> Option<Release> {
     Some(Release {
         exe_url: url(EXE_ASSET)?,
         sha_url: url(SHA_ASSET)?,
+        setup: url(SETUP_ASSET).zip(url(SETUP_SHA_ASSET)),
         page_url: gh.html_url.clone(),
         version,
     })
@@ -95,9 +106,17 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok(parse_release(gh).filter(is_newer))
 }
 
-/// Download, verify, replace the running exe and restart. Only returns on error.
-pub fn install(release: &Release) -> Result<(), String> {
-    let expected = get(&release.sha_url)?
+/// True when this exe was installed by the installer (its uninstaller is next to it).
+pub fn is_installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("unins000.exe").exists()))
+        .unwrap_or(false)
+}
+
+/// Download `url` and check it against the SHA-256 in `sha_url`.
+fn download_verified(url: &str, sha_url: &str) -> Result<Vec<u8>, String> {
+    let expected = get(sha_url)?
         .body_mut()
         .read_to_string()
         .map_err(|e| e.to_string())?;
@@ -107,17 +126,35 @@ pub fn install(release: &Release) -> Result<(), String> {
         .unwrap_or_default()
         .to_lowercase();
 
-    let bytes = get(&release.exe_url)?
+    let bytes = get(url)?
         .body_mut()
         .with_config()
         .limit(200 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if actual != expected {
+    if hex::encode(Sha256::digest(&bytes)) != expected {
         return Err("Downloaded update failed its checksum check; not installing.".into());
     }
+    Ok(bytes)
+}
 
+/// Download, verify and apply the update, then restart. Only returns on error.
+pub fn install(release: &Release) -> Result<(), String> {
+    if is_installed()
+        && let Some((setup_url, setup_sha_url)) = &release.setup
+    {
+        let bytes = download_verified(setup_url, setup_sha_url)?;
+        let tmp = std::env::temp_dir().join(format!("VibeClicker-Setup-{}.exe", release.version));
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        // The installer closes this app, upgrades it and starts it again.
+        std::process::Command::new(&tmp)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            .spawn()
+            .map_err(|e| format!("Could not start the installer: {e}"))?;
+        std::process::exit(0);
+    }
+
+    let bytes = download_verified(&release.exe_url, &release.sha_url)?;
     let tmp = std::env::temp_dir().join(format!("VibeClicker-{}.exe", release.version));
     std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     let result =
@@ -181,7 +218,23 @@ mod tests {
         let r = parse_release(gh("v99.0.0", &[EXE_ASSET, SHA_ASSET])).unwrap();
         assert_eq!(r.version, semver::Version::new(99, 0, 0));
         assert!(r.exe_url.ends_with(EXE_ASSET));
+        assert!(r.setup.is_none());
         assert!(is_newer(&r));
+    }
+
+    #[test]
+    fn picks_up_installer_assets() {
+        let r = parse_release(gh(
+            "v1.2.3",
+            &[EXE_ASSET, SHA_ASSET, SETUP_ASSET, SETUP_SHA_ASSET],
+        ))
+        .unwrap();
+        let (setup, sha) = r.setup.unwrap();
+        assert!(setup.ends_with(SETUP_ASSET));
+        assert!(sha.ends_with(SETUP_SHA_ASSET));
+        // Installer without its checksum is ignored.
+        let r = parse_release(gh("v1.2.3", &[EXE_ASSET, SHA_ASSET, SETUP_ASSET])).unwrap();
+        assert!(r.setup.is_none());
     }
 
     #[test]
