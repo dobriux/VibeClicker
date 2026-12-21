@@ -52,6 +52,9 @@ and are kept if you uninstall.
 - Records the full mouse path (moves), clicks, drags and scrolling with their
   timing, and replays them the same way
 - Plays back once, N times, or in a loop, at 0.25×–4× speed, with a pause between repeats
+- Humanized playback (optional): each repeat plays up to ±N% quicker or slower
+  with its pauses varied on their own, and each click or drag lands a few px
+  off the recorded spot (drags keep their shape; the path in between glides)
 - Save / load recordings as `.json`; the last recording is kept between runs
 - Stops if you move the mouse (optional); held buttons are always released on stop
 

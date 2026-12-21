@@ -161,6 +161,13 @@ pub struct PlaybackConfig {
     pub times: u32,
     pub loop_delay_ms: u64,
     pub stop_on_mouse_move: bool,
+    /// Play each repeat a little quicker or slower, and vary each pause.
+    pub vary_timing: bool,
+    /// Up to this many percent quicker or slower.
+    pub timing_pct: u32,
+    /// Shift where each click lands by a few px (the path follows smoothly).
+    pub vary_position: bool,
+    pub position_px: u32,
 }
 
 impl Default for PlaybackConfig {
@@ -171,8 +178,160 @@ impl Default for PlaybackConfig {
             times: 3,
             loop_delay_ms: 500,
             stop_on_mouse_move: true,
+            vary_timing: false,
+            timing_pct: 15,
+            vary_position: false,
+            position_px: 3,
         }
     }
+}
+
+impl PlaybackConfig {
+    pub fn humanizes(&self) -> bool {
+        self.vary_timing || self.vary_position
+    }
+}
+
+/// Gaps at least this long count as pauses and get their own random length;
+/// shorter gaps (the steady stream of mouse moves) follow the repeat's tempo.
+const PAUSE_MS: u64 = 40;
+
+/// A random value in -x..=x.
+fn spread(x: f64) -> f64 {
+    if x <= 0.0 {
+        0.0
+    } else {
+        rand::random_range(-x..=x)
+    }
+}
+
+/// One varied run-through of a recording, for less robotic playback.
+///
+/// * Timing: the whole repeat plays up to ±pct/2 quicker or slower, and each
+///   pause of PAUSE_MS or more is stretched or shortened by up to ±pct on
+///   its own. The order of events never changes.
+/// * Position: each click or drag gets its own random offset within the
+///   radius and keeps it while a button is held, so drags keep their shape.
+///   Moves in between glide from one offset to the next.
+pub fn humanize(events: &[Event], cfg: &PlaybackConfig) -> Vec<Event> {
+    let pct = if cfg.vary_timing {
+        f64::from(cfg.timing_pct.min(50)) / 100.0
+    } else {
+        0.0
+    };
+    let radius = if cfg.vary_position {
+        cfg.position_px.min(50)
+    } else {
+        0
+    };
+
+    // Offsets: fixed for every event from a press until all buttons are up.
+    let mut fixed: Vec<Option<(f64, f64)>> = vec![None; events.len()];
+    let mut held: HashSet<MouseButton> = HashSet::new();
+    let mut current = (0.0, 0.0);
+    for (i, ev) in events.iter().enumerate() {
+        match ev.action {
+            Action::Down { button, .. } => {
+                if held.is_empty() {
+                    let (dx, dy) = crate::clicker::jitter((0, 0), radius);
+                    current = (f64::from(dx), f64::from(dy));
+                }
+                held.insert(button);
+                fixed[i] = Some(current);
+            }
+            Action::Up { button, .. } => {
+                if held.remove(&button) || !held.is_empty() {
+                    fixed[i] = Some(current);
+                }
+            }
+            _ if !held.is_empty() => fixed[i] = Some(current),
+            _ => {}
+        }
+    }
+    // Everything else glides between the nearest fixed events around it.
+    let keys: Vec<usize> = (0..events.len()).filter(|&i| fixed[i].is_some()).collect();
+    let lone = {
+        let (dx, dy) = crate::clicker::jitter((0, 0), radius);
+        (f64::from(dx), f64::from(dy))
+    };
+    let mut k = 0;
+    let mut offsets = Vec::with_capacity(events.len());
+    for (i, ev) in events.iter().enumerate() {
+        if let Some(o) = fixed[i] {
+            offsets.push(o);
+            continue;
+        }
+        while k < keys.len() && keys[k] < i {
+            k += 1;
+        }
+        let before = k.checked_sub(1).map(|j| keys[j]);
+        let after = keys.get(k).copied();
+        offsets.push(match (before, after) {
+            (None, None) => lone,
+            (Some(b), None) => fixed[b].unwrap(),
+            (None, Some(a)) => fixed[a].unwrap(),
+            (Some(b), Some(a)) => {
+                let (tb, ta) = (events[b].t_ms as f64, events[a].t_ms as f64);
+                let f = if ta > tb {
+                    (ev.t_ms as f64 - tb) / (ta - tb)
+                } else {
+                    0.0
+                };
+                let (ob, oa) = (fixed[b].unwrap(), fixed[a].unwrap());
+                (ob.0 + (oa.0 - ob.0) * f, ob.1 + (oa.1 - ob.1) * f)
+            }
+        });
+    }
+
+    let tempo = 1.0 + spread(pct / 2.0);
+    let mut prev = 0;
+    let mut t = 0.0;
+    events
+        .iter()
+        .zip(offsets)
+        .map(|(ev, (dx, dy))| {
+            let gap = ev.t_ms.saturating_sub(prev);
+            prev = ev.t_ms;
+            let factor = if gap >= PAUSE_MS {
+                1.0 + spread(pct)
+            } else {
+                tempo
+            };
+            t += gap as f64 * factor;
+            let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+            let action = match ev.action {
+                Action::Move { x, y } => Action::Move {
+                    x: x + dx,
+                    y: y + dy,
+                },
+                Action::Down { button, x, y } => Action::Down {
+                    button,
+                    x: x + dx,
+                    y: y + dy,
+                },
+                Action::Up { button, x, y } => Action::Up {
+                    button,
+                    x: x + dx,
+                    y: y + dy,
+                },
+                Action::Wheel {
+                    x,
+                    y,
+                    delta,
+                    horizontal,
+                } => Action::Wheel {
+                    x: x + dx,
+                    y: y + dy,
+                    delta,
+                    horizontal,
+                },
+            };
+            Event {
+                t_ms: t.round() as u64,
+                action,
+            }
+        })
+        .collect()
 }
 
 /// If the user moves the mouse further than this from where playback put it,
@@ -211,8 +370,15 @@ pub fn play(rec: &Recording, cfg: &PlaybackConfig, progress: &Progress) {
             break;
         }
 
+        let varied;
+        let events = if cfg.humanizes() {
+            varied = humanize(&rec.events, cfg);
+            &varied
+        } else {
+            &rec.events
+        };
         let start = Instant::now();
-        for ev in &rec.events {
+        for ev in events {
             let at = start + Duration::from_secs_f64(ev.t_ms as f64 / 1000.0 / speed);
             if !sleep_until(at, &progress.stop) {
                 end_msg = "Playback stopped.".into();
@@ -259,6 +425,113 @@ pub fn play(rec: &Recording, cfg: &PlaybackConfig, progress: &Progress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moves, a click, a pause, a drag, then more moves.
+    fn sample() -> Vec<Event> {
+        let l = MouseButton::Left;
+        vec![
+            ev(0, Action::Move { x: 0, y: 0 }),
+            ev(8, Action::Move { x: 10, y: 0 }),
+            ev(
+                16,
+                Action::Down {
+                    button: l,
+                    x: 20,
+                    y: 0,
+                },
+            ),
+            ev(
+                90,
+                Action::Up {
+                    button: l,
+                    x: 20,
+                    y: 0,
+                },
+            ),
+            ev(600, Action::Move { x: 30, y: 10 }),
+            ev(
+                610,
+                Action::Down {
+                    button: l,
+                    x: 40,
+                    y: 10,
+                },
+            ),
+            ev(620, Action::Move { x: 60, y: 30 }),
+            ev(630, Action::Move { x: 80, y: 50 }),
+            ev(
+                700,
+                Action::Up {
+                    button: l,
+                    x: 80,
+                    y: 50,
+                },
+            ),
+            ev(1500, Action::Move { x: 100, y: 100 }),
+        ]
+    }
+
+    #[test]
+    fn humanize_off_changes_nothing() {
+        let cfg = PlaybackConfig::default();
+        assert!(!cfg.humanizes());
+        assert_eq!(humanize(&sample(), &cfg), sample());
+    }
+
+    #[test]
+    fn humanized_timing_keeps_order_and_bounds() {
+        let cfg = PlaybackConfig {
+            vary_timing: true,
+            timing_pct: 20,
+            ..Default::default()
+        };
+        let orig = sample();
+        for _ in 0..200 {
+            let h = humanize(&orig, &cfg);
+            assert_eq!(h.len(), orig.len());
+            for (a, b) in h.iter().zip(&orig) {
+                assert_eq!(a.action, b.action, "timing only must not move anything");
+            }
+            for w in h.windows(2) {
+                assert!(w[0].t_ms <= w[1].t_ms, "events must stay in order");
+            }
+            // Never more than 20% off overall (plus rounding).
+            let (d, o) = (h.last().unwrap().t_ms as f64, 1500.0);
+            assert!(d >= o * 0.8 - 2.0 && d <= o * 1.2 + 2.0, "{d}");
+        }
+    }
+
+    #[test]
+    fn humanized_position_stays_close_and_keeps_drags() {
+        let cfg = PlaybackConfig {
+            vary_position: true,
+            position_px: 5,
+            ..Default::default()
+        };
+        let orig = sample();
+        let mut moved = false;
+        for _ in 0..200 {
+            let h = humanize(&orig, &cfg);
+            let off: Vec<(i32, i32)> = h
+                .iter()
+                .zip(&orig)
+                .map(|(a, b)| {
+                    assert_eq!(a.t_ms, b.t_ms, "position only must not change timing");
+                    let (p, q) = (a.action.pos(), b.action.pos());
+                    (p.0 - q.0, p.1 - q.1)
+                })
+                .collect();
+            for &(dx, dy) in &off {
+                assert!(dx * dx + dy * dy <= 36, "({dx},{dy}) too far");
+                moved |= (dx, dy) != (0, 0);
+            }
+            // A click lands and releases at the same offset...
+            assert_eq!(off[2], off[3]);
+            // ...and a whole drag keeps one offset, so its shape is unchanged.
+            assert!(off[5..=8].iter().all(|&o| o == off[5]));
+        }
+        assert!(moved);
+    }
 
     fn ev(t_ms: u64, action: Action) -> Event {
         Event { t_ms, action }

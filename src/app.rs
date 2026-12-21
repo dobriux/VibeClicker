@@ -1399,6 +1399,47 @@ impl VibeApp {
                 t::switch_row(ui, &mut p.stop_on_mouse_move, "Stop if I move the mouse");
             });
         });
+
+        let humanize_note = RichText::new("Makes playback look less robotic")
+            .font(t::regular(12.0))
+            .color(t::FAINT);
+        t::card(
+            ui,
+            &t::CARD_PLAIN,
+            Some("Humanize"),
+            Some(humanize_note),
+            |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    let p = &mut self.settings.playback;
+                    t::switch_row(ui, &mut p.vary_timing, "Vary the timing");
+                    ui.add_enabled_ui(p.vary_timing, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width();
+                            t::number_field(
+                                ui,
+                                &mut p.timing_pct,
+                                1..=50,
+                                "% quicker or slower, at random",
+                                w,
+                            );
+                        });
+                    });
+                    t::switch_row(ui, &mut p.vary_position, "Vary where each click lands");
+                    ui.add_enabled_ui(p.vary_position, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width();
+                            t::number_field(
+                                ui,
+                                &mut p.position_px,
+                                1..=50,
+                                "px around the spot",
+                                w,
+                            );
+                        });
+                    });
+                });
+            },
+        );
     }
 
     fn settings_tab(&mut self, ui: &mut Ui) {
