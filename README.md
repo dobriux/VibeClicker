@@ -47,17 +47,18 @@ The release exe is `target/release/vibeclicker.exe`.
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` (e.g. `0.2.0`) and commit.
-2. Tag and push:
-   ```powershell
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-3. The **Release** workflow builds the exe and publishes a GitHub release with
-   `VibeClicker.exe` and `VibeClicker.exe.sha256`. Running copies of the app
-   will offer the update on their next start.
+Every push to `main` publishes a release automatically (pushes that only change
+Markdown files are skipped). The **Release** workflow checks formatting, runs
+clippy and the tests, builds the exe and publishes a GitHub release with
+`VibeClicker.exe` and `VibeClicker.exe.sha256`. Running copies of the app
+offer the update on their next start.
 
-The workflow fails if the tag doesn't match the version in `Cargo.toml`.
+Versions are `MAJOR.MINOR` from `Cargo.toml` plus the workflow run number, so
+they always go up: `0.1.1`, `0.1.2`, … To start a new line (e.g. `0.2.x` or
+`1.0.x`), change `MAJOR.MINOR` in `Cargo.toml`. The patch number there is ignored.
+
+Branches other than `main` and pull requests run the **CI** workflow (same
+checks, no release). A release can also be started by hand from the Actions tab.
 
 ## Project layout
 

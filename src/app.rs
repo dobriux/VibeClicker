@@ -47,7 +47,8 @@ impl VibeApp {
             .and_then(|p| Recording::load(&p).ok())
             .unwrap_or_default();
         let update = Arc::new(Mutex::new(UpdateState::Idle));
-        if settings.check_updates_on_start {
+        // Dev builds (`cargo run`) always look older than published releases.
+        if settings.check_updates_on_start && !cfg!(debug_assertions) {
             updater::spawn_check(update.clone(), cc.egui_ctx.clone());
         }
         Self {

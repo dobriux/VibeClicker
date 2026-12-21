@@ -1,9 +1,10 @@
 name: CI
 
+# Pushes to main are built, tested and published by release.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
+  push:
+    branches-ignore: [main]
 
 permissions:
   contents: read
