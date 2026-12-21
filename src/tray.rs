@@ -33,6 +33,17 @@ pub enum TrayCommand {
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// Sent by a second copy of the app (see `single.rs`): show the window.
+pub const WM_SHOW_REQUEST: u32 = WM_APP + 2;
+
+/// The hidden window is how a second copy finds this one; dev builds use their
+/// own name so they never talk to an installed copy.
+pub const CLASS_NAME: PCWSTR = if cfg!(debug_assertions) {
+    w!("VibeClickerTrayDev")
+} else {
+    w!("VibeClickerTray")
+};
+pub const WINDOW_TITLE: PCWSTR = w!("VibeClicker tray");
 const ID_SHOW: usize = 1;
 const ID_CLICKER: usize = 2;
 const ID_RECORD: usize = 3;
@@ -59,7 +70,7 @@ pub fn create() {
         let Ok(module) = GetModuleHandleW(None) else {
             return;
         };
-        let class = w!("VibeClickerTray");
+        let class = CLASS_NAME;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
@@ -71,7 +82,7 @@ pub fn create() {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
-            w!("VibeClicker tray"),
+            WINDOW_TITLE,
             WS_OVERLAPPED,
             0,
             0,
@@ -219,6 +230,10 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_SHOW_REQUEST {
+        emit(HookEvent::Tray(TrayCommand::Show));
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         match lparam.0 as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => emit(HookEvent::Tray(TrayCommand::Show)),

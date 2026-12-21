@@ -151,6 +151,7 @@ pub fn install(release: &Release) -> Result<(), String> {
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
             .spawn()
             .map_err(|e| format!("Could not start the installer: {e}"))?;
+        crate::tray::remove();
         std::process::exit(0);
     }
 
@@ -163,9 +164,12 @@ pub fn install(release: &Release) -> Result<(), String> {
     result?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // The new copy waits for this one to exit (single-instance guard).
     std::process::Command::new(exe)
+        .arg(crate::single::AFTER_UPDATE_FLAG)
         .spawn()
         .map_err(|e| format!("Updated, but could not restart: {e}"))?;
+    crate::tray::remove();
     std::process::exit(0);
 }
 

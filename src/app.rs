@@ -44,6 +44,10 @@ pub struct VibeApp {
     active_hotkeys: Hotkeys,
     /// The window is hidden to the tray.
     hidden: bool,
+    /// Minimized state last frame, so we hide only when the window *becomes*
+    /// minimized. Right after `show_window` it still reads as minimized for a
+    /// frame or two, and hiding on the state alone would undo the show.
+    was_minimized: bool,
     ctx: egui::Context,
 }
 
@@ -70,6 +74,7 @@ impl VibeApp {
             active_hotkeys: settings.hotkeys,
             rebinding: None,
             hidden: false,
+            was_minimized: false,
             saved_settings: settings.clone(),
             settings,
             changed_at: None,
@@ -1279,7 +1284,9 @@ impl eframe::App for VibeApp {
                 i.viewport().focused.unwrap_or(true),
             )
         });
-        if self.settings.minimize_to_tray && minimized && !self.hidden {
+        let just_minimized = minimized && !self.was_minimized;
+        self.was_minimized = minimized;
+        if self.settings.minimize_to_tray && just_minimized && !self.hidden {
             self.hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.status = "Running in the tray".into();

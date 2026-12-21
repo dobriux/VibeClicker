@@ -8,6 +8,7 @@ mod input;
 mod keys;
 mod recording;
 mod settings;
+mod single;
 mod theme;
 mod tray;
 mod updater;
@@ -21,6 +22,12 @@ fn main() -> eframe::Result {
     // Use real pixel coordinates everywhere (hooks, SetCursorPos) on scaled displays.
     // SAFETY: plain Win32 call; fails harmlessly if awareness was already set.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+    let after_update = std::env::args().any(|a| a == single::AFTER_UPDATE_FLAG);
+    if !single::claim(after_update) {
+        single::show_running_copy();
+        return Ok(());
+    }
 
     let hook_events = hooks::start();
 
