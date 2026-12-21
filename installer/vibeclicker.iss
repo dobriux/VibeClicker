@@ -43,6 +43,7 @@ OutputBaseFilename=VibeClicker-Setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\VibeClicker.exe
 UninstallDisplayName=VibeClicker
 CloseApplications=force

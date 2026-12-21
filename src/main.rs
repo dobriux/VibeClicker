@@ -26,7 +26,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("VibeClicker {}", updater::CURRENT_VERSION))
             .with_inner_size([480.0, 780.0])
-            .with_min_inner_size([440.0, 620.0]),
+            .with_min_inner_size([440.0, 620.0])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     eframe::run_native(
