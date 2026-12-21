@@ -393,7 +393,9 @@ impl VibeApp {
             ));
         }
         if let Some(job) = self.clicker.as_ref().filter(|j| j.is_running()) {
-            let text = if self.settings.clicker.holds() {
+            let text = if let Some(left) = job.break_left() {
+                on_break(left)
+            } else if self.settings.clicker.holds() {
                 format!("Holding · {} s", job.count())
             } else {
                 format!("Clicking · {} clicks", job.count())
@@ -407,6 +409,9 @@ impl VibeApp {
             return Some((t::ACCENT, text));
         }
         if let Some(job) = self.player.as_ref().filter(|j| j.is_running()) {
+            if let Some(left) = job.break_left() {
+                return Some((t::ACCENT, on_break(left)));
+            }
             return Some((t::ACCENT, format!("Playing · {} repeats done", job.count())));
         }
         None
@@ -948,6 +953,7 @@ impl VibeApp {
                             });
                         });
                     });
+                    breaks_ui(ui, &mut c.breaks);
                 },
             );
 
@@ -1437,6 +1443,7 @@ impl VibeApp {
                             );
                         });
                     });
+                    breaks_ui(ui, &mut p.breaks);
                 });
             },
         );
@@ -1844,6 +1851,41 @@ fn ago(d: Duration) -> String {
         60..3600 => format!("{} min ago", d.as_secs() / 60),
         _ => format!("{} h ago", d.as_secs() / 3600),
     }
+}
+
+/// "On a break · back in 1:05" (or "42 s" under a minute).
+fn on_break(left: Duration) -> String {
+    let s = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    if s >= 60 {
+        format!("On a break · back in {}:{:02}", s / 60, s % 60)
+    } else {
+        format!("On a break · back in {s} s")
+    }
+}
+
+/// The "Take random breaks" switch and its two ranges.
+fn breaks_ui(ui: &mut Ui, b: &mut crate::breaks::Breaks) {
+    t::switch_row(ui, &mut b.enabled, "Take random breaks");
+    ui.add_enabled_ui(b.enabled, |ui| {
+        let range = |ui: &mut Ui, label: &str, lo: &mut u32, hi: &mut u32, max: u32, unit: &str| {
+            ui.horizontal(|ui| {
+                row_label(ui, label);
+                let w = (ui.available_width() - 40.0) / 2.0;
+                t::number_field(ui, lo, 1..=max, unit, w);
+                ui.label(RichText::new("to").font(t::regular(12.0)).color(t::FAINT));
+                t::number_field(ui, hi, 1..=max, unit, w);
+            });
+        };
+        range(
+            ui,
+            "Every",
+            &mut b.every_min,
+            &mut b.every_max,
+            1_440,
+            "min",
+        );
+        range(ui, "For", &mut b.length_min, &mut b.length_max, 3_600, "s");
+    });
 }
 
 fn row_label(ui: &mut Ui, text: &str) {

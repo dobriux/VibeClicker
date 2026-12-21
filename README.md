@@ -38,6 +38,9 @@ and are kept if you uninstall.
 - Land each click at a random spot within N px of the fixed spot (or of each
   sequence step)
 - Make each sequence wait up to ±N% longer or shorter, at random
+- Take random breaks: every N–M minutes, stop for X–Y seconds, then carry on
+  (any click mode; Hold lets go of the button during the break). The status
+  shows "On a break · back in 0:42"
 - Combine with the random interval for clicks that look less robotic
 
 **Tray and status badge**
@@ -55,6 +58,7 @@ and are kept if you uninstall.
 - Humanized playback (optional): each repeat plays up to ±N% quicker or slower
   with its pauses varied on their own, and each click or drag lands a few px
   off the recorded spot (drags keep their shape; the path in between glides)
+- Random breaks during playback too, only ever between clicks and drags
 - Save / load recordings as `.json`; the last recording is kept between runs
 - Stops if you move the mouse (optional); held buttons are always released on stop
 
@@ -119,6 +123,7 @@ checks, no release). A release can also be started by hand from the Actions tab.
 |------|--------------|
 | `src/app.rs` | The window (egui): Clicker, Recorder, Settings tabs |
 | `src/clicker.rs` | Auto clicker loop and its settings |
+| `src/breaks.rs` | Random breaks for the clicker and playback |
 | `src/recording.rs` | Recording format, clean-up and playback |
 | `src/hooks.rs` | Global mouse/keyboard hooks: hotkeys, recording, picking |
 | `src/input.rs` | Sends mouse input through Win32 `SendInput` |

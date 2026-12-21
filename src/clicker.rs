@@ -1,9 +1,10 @@
 //! The classic auto clicker.
 
+use crate::breaks::{self, BreakClock, Breaks};
 use crate::input::{self, MouseButton};
-use crate::worker::{Progress, sleep_until};
+use crate::worker::{Progress, Wait, wait};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +125,8 @@ pub struct ClickerConfig {
     /// Stop after `time_limit_min` minutes, in any mode.
     pub time_limit_enabled: bool,
     pub time_limit_min: u64,
+    /// Every so often, stop for a while.
+    pub breaks: Breaks,
     /// Settings from before v0.1.5 had `"double_click": true` instead of `kind`.
     /// Read only; see [`ClickerConfig::migrate`].
     #[serde(rename = "double_click", skip_serializing)]
@@ -160,6 +163,7 @@ impl Default for ClickerConfig {
             wait_jitter_pct: 20,
             time_limit_enabled: false,
             time_limit_min: 30,
+            breaks: Breaks::default(),
             legacy_double_click: false,
         }
     }
@@ -263,23 +267,17 @@ pub fn vary_wait(ms: u64, pct: u32) -> u64 {
     rand::random_range(ms - delta..=ms + delta).max(1)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Wait {
-    Go,
-    Stopped,
-    TimeUp,
-}
-
-/// Sleep until `next`, but wake at `end` (the time limit) if that comes first.
-fn wait(next: Instant, end: Option<Instant>, stop: &AtomicBool) -> Wait {
-    let target = end.map_or(next, |e| next.min(e));
-    if !sleep_until(target, stop) {
-        return Wait::Stopped;
+/// Wait until next, then take a break first if one is due.
+fn wait_then_break(
+    next: Instant,
+    end: Option<Instant>,
+    progress: &Progress,
+    clock: &mut BreakClock,
+) -> Wait {
+    match wait(next, end, &progress.stop) {
+        Wait::Go => clock.take_if_due(progress, end).unwrap_or(Wait::Go),
+        other => other,
     }
-    if end.is_some_and(|e| Instant::now() >= e) {
-        return Wait::TimeUp;
-    }
-    Wait::Go
 }
 
 /// Press and release, holding for `hold`.
@@ -314,6 +312,8 @@ fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
     input::button(cfg.button, true);
     let start = Instant::now();
     let end = cfg.deadline(start);
+    let mut clock = BreakClock::new(&cfg.breaks, start);
+    let mut down = true;
     let msg = loop {
         match wait(
             Instant::now() + Duration::from_millis(50),
@@ -324,21 +324,38 @@ fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
             Wait::Stopped => break "Released.".to_owned(),
             Wait::TimeUp => break "Time's up, released.".to_owned(),
         }
+        if clock.due_now() {
+            // A break: let go, rest, then press again in the same place.
+            input::button(cfg.button, false);
+            down = false;
+            match clock.take_if_due(progress, end).unwrap_or(Wait::Go) {
+                Wait::Go => {}
+                Wait::Stopped => break "Released.".to_owned(),
+                Wait::TimeUp => break "Time's up, released.".to_owned(),
+            }
+        }
         if cfg.stop_on_mouse_move
             && let Some(p) = placed_at
             && input::distance(input::cursor_pos(), p) > MOVE_TOLERANCE_PX
         {
             break "Released: you moved the mouse.".to_owned();
         }
+        if !down {
+            input::button(cfg.button, true);
+            down = true;
+        }
         progress
             .count
             .store(start.elapsed().as_secs(), Ordering::Relaxed);
         progress.repaint();
     };
-    input::button(cfg.button, false);
+    if down {
+        input::button(cfg.button, false);
+    }
     progress.finish(&format!(
-        "{msg} Held for {:.1} s.",
-        start.elapsed().as_secs_f64()
+        "{msg} Held for {:.1} s{}.",
+        start.elapsed().as_secs_f64(),
+        breaks::summary(clock.taken)
     ));
 }
 
@@ -354,28 +371,32 @@ fn run_sequence(cfg: &ClickerConfig, progress: &Progress) {
     let mut placed_at: Option<(i32, i32)> = None;
     let mut next_click = Instant::now();
     let end = cfg.deadline(next_click);
+    let mut clock = BreakClock::new(&cfg.breaks, next_click);
     loop {
         if cfg.limit_enabled && rounds >= cfg.limit {
             progress.finish(&format!(
-                "Done: {rounds} round{} ({clicks} clicks).",
-                plural(rounds)
+                "Done: {rounds} round{} ({clicks} clicks{}).",
+                plural(rounds),
+                breaks::summary(clock.taken)
             ));
             return;
         }
         for step in &cfg.sequence {
-            match wait(next_click, end, &progress.stop) {
+            match wait_then_break(next_click, end, progress, &mut clock) {
                 Wait::Go => {}
                 Wait::Stopped => {
                     progress.finish(&format!(
-                        "Stopped after {rounds} full round{} ({clicks} clicks).",
-                        plural(rounds)
+                        "Stopped after {rounds} full round{} ({clicks} clicks{}).",
+                        plural(rounds),
+                        breaks::summary(clock.taken)
                     ));
                     return;
                 }
                 Wait::TimeUp => {
                     progress.finish(&format!(
-                        "Time's up: {rounds} full round{} ({clicks} clicks).",
-                        plural(rounds)
+                        "Time's up: {rounds} full round{} ({clicks} clicks{}).",
+                        plural(rounds),
+                        breaks::summary(clock.taken)
                     ));
                     return;
                 }
@@ -416,20 +437,30 @@ pub fn run(cfg: &ClickerConfig, progress: &Progress) {
     let mut next_click = Instant::now();
     let end = cfg.deadline(next_click);
     let mut done: u64 = 0;
+    let mut clock = BreakClock::new(&cfg.breaks, next_click);
 
     loop {
         if cfg.limit_enabled && done >= cfg.limit {
-            progress.finish(&format!("Done: {done} clicks."));
+            progress.finish(&format!(
+                "Done: {done} clicks{}.",
+                breaks::summary(clock.taken)
+            ));
             return;
         }
-        match wait(next_click, end, &progress.stop) {
+        match wait_then_break(next_click, end, progress, &mut clock) {
             Wait::Go => {}
             Wait::Stopped => {
-                progress.finish(&format!("Stopped after {done} clicks."));
+                progress.finish(&format!(
+                    "Stopped after {done} clicks{}.",
+                    breaks::summary(clock.taken)
+                ));
                 return;
             }
             Wait::TimeUp => {
-                progress.finish(&format!("Time's up: {done} clicks."));
+                progress.finish(&format!(
+                    "Time's up: {done} clicks{}.",
+                    breaks::summary(clock.taken)
+                ));
                 return;
             }
         }
@@ -461,6 +492,7 @@ pub fn run(cfg: &ClickerConfig, progress: &Progress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn random_delay_stays_in_range() {

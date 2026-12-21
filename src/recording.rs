@@ -7,7 +7,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::worker::{Progress, sleep_until};
+use crate::breaks::{self, BreakClock, Breaks};
+use crate::worker::{Progress, Wait, sleep_until};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -168,6 +169,8 @@ pub struct PlaybackConfig {
     /// Shift where each click lands by a few px (the path follows smoothly).
     pub vary_position: bool,
     pub position_px: u32,
+    /// Every so often, stop for a while (only between clicks and drags).
+    pub breaks: Breaks,
 }
 
 impl Default for PlaybackConfig {
@@ -182,6 +185,7 @@ impl Default for PlaybackConfig {
             timing_pct: 15,
             vary_position: false,
             position_px: 3,
+            breaks: Breaks::default(),
         }
     }
 }
@@ -355,6 +359,7 @@ pub fn play(rec: &Recording, cfg: &PlaybackConfig, progress: &Progress) {
     let mut expected: Option<(i32, i32)> = None;
     let mut loop_no: u32 = 0;
     let mut end_msg = String::from("Playback finished.");
+    let mut clock = BreakClock::new(&cfg.breaks, Instant::now());
 
     'outer: loop {
         if loops.is_some_and(|n| loop_no >= n) {
@@ -377,8 +382,17 @@ pub fn play(rec: &Recording, cfg: &PlaybackConfig, progress: &Progress) {
         } else {
             &rec.events
         };
-        let start = Instant::now();
+        let mut start = Instant::now();
         for ev in events {
+            // Breaks only fall between clicks and drags, never in the middle.
+            if held.is_empty() && clock.due_now() {
+                let rest_from = Instant::now();
+                if clock.take_if_due(progress, None) == Some(Wait::Stopped) {
+                    end_msg = "Playback stopped.".into();
+                    break 'outer;
+                }
+                start += rest_from.elapsed();
+            }
             let at = start + Duration::from_secs_f64(ev.t_ms as f64 / 1000.0 / speed);
             if !sleep_until(at, &progress.stop) {
                 end_msg = "Playback stopped.".into();
@@ -419,7 +433,11 @@ pub fn play(rec: &Recording, cfg: &PlaybackConfig, progress: &Progress) {
     for b in held {
         input::button(b, false);
     }
-    progress.finish(&end_msg);
+    progress.finish(&format!(
+        "{}{}.",
+        end_msg.trim_end_matches('.'),
+        breaks::summary(clock.taken)
+    ));
 }
 
 #[cfg(test)]

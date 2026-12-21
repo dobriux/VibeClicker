@@ -10,6 +10,8 @@ pub struct Progress {
     pub running: AtomicBool,
     pub count: AtomicU64,
     message: Mutex<Option<String>>,
+    /// When the current break ends, while the job is on a break.
+    break_until: Mutex<Option<Instant>>,
     ctx: egui::Context,
 }
 
@@ -27,6 +29,17 @@ impl Progress {
     pub fn take_message(&self) -> Option<String> {
         self.message.lock().unwrap().take()
     }
+
+    pub fn set_break(&self, until: Option<Instant>) {
+        *self.break_until.lock().unwrap() = until;
+        self.repaint();
+    }
+
+    /// Time left on the current break, if the job is on one.
+    pub fn break_left(&self) -> Option<Duration> {
+        let until = (*self.break_until.lock().unwrap())?;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
 }
 
 pub struct Job {
@@ -41,6 +54,7 @@ impl Job {
             running: AtomicBool::new(true),
             count: AtomicU64::new(0),
             message: Mutex::new(None),
+            break_until: Mutex::new(None),
             ctx: ctx.clone(),
         });
         let p = progress.clone();
@@ -60,6 +74,10 @@ impl Job {
 
     pub fn is_running(&self) -> bool {
         self.progress.running.load(Ordering::SeqCst)
+    }
+
+    pub fn break_left(&self) -> Option<Duration> {
+        self.progress.break_left()
     }
 
     pub fn count(&self) -> u64 {
@@ -93,4 +111,23 @@ pub fn sleep_until(deadline: Instant, stop: &AtomicBool) -> bool {
         }
         std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wait {
+    Go,
+    Stopped,
+    TimeUp,
+}
+
+/// Sleep until next, but wake at end (the time limit) if that comes first.
+pub fn wait(next: Instant, end: Option<Instant>, stop: &AtomicBool) -> Wait {
+    let target = end.map_or(next, |e| next.min(e));
+    if !sleep_until(target, stop) {
+        return Wait::Stopped;
+    }
+    if end.is_some_and(|e| Instant::now() >= e) {
+        return Wait::TimeUp;
+    }
+    Wait::Go
 }

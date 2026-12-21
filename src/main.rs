@@ -3,6 +3,7 @@
 
 mod app;
 mod autostart;
+mod breaks;
 mod clicker;
 mod hooks;
 mod input;
