@@ -76,14 +76,6 @@ pub fn button(button: MouseButton, down: bool) {
     send(button.flags(down), 0);
 }
 
-pub fn click(button_: MouseButton, double: bool) {
-    let times = if double { 2 } else { 1 };
-    for _ in 0..times {
-        button(button_, true);
-        button(button_, false);
-    }
-}
-
 /// `delta` is in wheel units (120 = one notch).
 pub fn wheel(delta: i32, horizontal: bool) {
     let flags = if horizontal {

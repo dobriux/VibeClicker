@@ -16,12 +16,25 @@ and are kept if you uninstall.
 ## Features
 
 **Clicker** (F6)
-- Left, right or middle button; single or double click
+- Left, right or middle button; single click, double click, or **hold** (press and
+  keep the button down until stopped)
 - Fixed interval, or a random interval between a min and max (ms)
 - Click where the cursor is, at a fixed spot, or at a random spot inside an area
   (use **Pick…** / **Pick area…** and click on the screen)
 - Run until stopped, or stop after N clicks
 - Stops automatically if you move the mouse (optional)
+
+**Humanize** (optional, on the Clicker tab)
+- Hold each click for a random time (e.g. 40–90 ms) instead of an instant tap
+- Land each click at a random spot within N px of the fixed spot
+- Combine with the random interval for clicks that look less robotic
+
+**Tray and status badge**
+- Icon in the notification area: left-click shows the window; right-click for
+  start/stop clicking, record, play and quit
+- Minimizing hides the window to the tray (optional)
+- While running in the background, a small always-on-top badge shows what is
+  going on and which key stops it (optional; it ignores the mouse)
 
 **Recorder** (F7 to record, F8 to play)
 - Records mouse moves, clicks, drags and scrolling with their timing
@@ -35,6 +48,10 @@ and are kept if you uninstall.
   (installed copies run the new installer silently; portable copies swap the exe)
 
 ## Hotkeys
+
+Defaults below. Change them in **Settings → Hotkeys**: click a key, then press the
+new key (with Ctrl / Shift / Alt if you like); Esc cancels. Picking a key that is
+already used swaps the two.
 
 | Key | Action |
 |-----|--------|

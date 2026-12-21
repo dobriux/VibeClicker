@@ -1,19 +1,24 @@
 //! System-wide low-level mouse and keyboard hooks.
 //!
 //! They run on their own thread with a message loop and are used for:
-//! * global hotkeys (F6/F7/F8) that work while another window has focus;
+//! * global hotkeys (configurable) that work while another window has focus;
+//! * "press a key" capture when the user rebinds a hotkey;
 //! * recording mouse input;
 //! * "pick a point on screen" (the picking click is swallowed).
 
 use crate::input::{MAGIC, MouseButton};
+use crate::keys::{self, Hotkey, Hotkeys};
 use crate::recording::{Action, Event, Recording};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::tray::TrayCommand;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F6, VK_F7, VK_F8};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
@@ -21,16 +26,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hotkey {
-    /// F6: start/stop the clicker.
-    Clicker,
-    /// F7: start/stop recording.
-    Record,
-    /// F8: start/stop playback.
-    Play,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickPurpose {
@@ -41,7 +36,10 @@ pub enum PickPurpose {
 
 #[derive(Clone, Copy, Debug)]
 pub enum HookEvent {
-    Hotkey(Hotkey),
+    Hotkey(keys::Action),
+    /// The user pressed a key while rebinding a hotkey (`None` = cancelled with Esc).
+    KeyCaptured(Option<Hotkey>),
+    Tray(TrayCommand),
     Picked(PickPurpose, i32, i32),
     PickCancelled,
 }
@@ -53,8 +51,11 @@ struct State {
     capture: Mutex<(Instant, Recording)>,
     pick: Mutex<Option<PickPurpose>>,
     swallow_left_up: AtomicBool,
-    /// Bit per hotkey that is currently held down (ignores key auto-repeat).
-    keys_down: AtomicU8,
+    hotkeys: Mutex<Hotkeys>,
+    capturing_key: AtomicBool,
+    /// Key whose key-up we swallow (it was a hotkey or a captured key);
+    /// also used to ignore key auto-repeat. 0 = none.
+    swallow_key_up: AtomicU16,
 }
 
 static STATE: LazyLock<State> = LazyLock::new(|| State {
@@ -64,10 +65,16 @@ static STATE: LazyLock<State> = LazyLock::new(|| State {
     capture: Mutex::new((Instant::now(), Recording::default())),
     pick: Mutex::new(None),
     swallow_left_up: AtomicBool::new(false),
-    keys_down: AtomicU8::new(0),
+    hotkeys: Mutex::new(Hotkeys {
+        clicker: Hotkey::plain(keys::VK_F6),
+        record: Hotkey::plain(keys::VK_F7),
+        play: Hotkey::plain(keys::VK_F8),
+    }),
+    capturing_key: AtomicBool::new(false),
+    swallow_key_up: AtomicU16::new(0),
 });
 
-fn emit(ev: HookEvent) {
+pub(crate) fn emit(ev: HookEvent) {
     if let Some(tx) = STATE.tx.lock().unwrap().as_ref() {
         let _ = tx.send(ev);
     }
@@ -88,6 +95,7 @@ pub fn start() -> Receiver<HookEvent> {
                 let module = GetModuleHandleW(None).ok().map(|m| m.into());
                 let _mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
                 let _kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
+                crate::tray::create();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -97,6 +105,16 @@ pub fn start() -> Receiver<HookEvent> {
         })
         .expect("failed to start input hook thread");
     rx
+}
+
+pub fn set_hotkeys(keys: Hotkeys) {
+    *STATE.hotkeys.lock().unwrap() = keys;
+}
+
+/// The next key press (with modifiers) is reported as `HookEvent::KeyCaptured`
+/// instead of reaching other apps or triggering hotkeys.
+pub fn capture_next_key(on: bool) {
+    STATE.capturing_key.store(on, Ordering::SeqCst);
 }
 
 pub fn set_repaint_context(ctx: &egui::Context) {
@@ -194,35 +212,62 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if (info.flags & LLKHF_INJECTED).0 == 0 {
-            on_key(wparam.0 as u32, info.vkCode);
+        if (info.flags & LLKHF_INJECTED).0 == 0 && on_key(wparam.0 as u32, info.vkCode as u16) {
+            return LRESULT(1); // swallow
         }
     }
     // SAFETY: passing the hook arguments through unchanged.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn on_key(msg: u32, vk: u32) {
+fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: plain Win32 call.
+    (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
+}
+
+/// Returns `true` to swallow the key event.
+fn on_key(msg: u32, vk: u16) -> bool {
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-    if vk == VK_ESCAPE.0 as u32 && is_down && STATE.pick.lock().unwrap().take().is_some() {
-        emit(HookEvent::PickCancelled);
-        return;
+    if is_up {
+        return STATE
+            .swallow_key_up
+            .compare_exchange(vk, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+    }
+    if !is_down || keys::is_modifier(vk) {
+        return false;
+    }
+    // Auto-repeat of a key we already handled.
+    if STATE.swallow_key_up.load(Ordering::SeqCst) == vk {
+        return true;
     }
 
-    let (bit, hotkey) = match vk {
-        v if v == VK_F6.0 as u32 => (1u8, Hotkey::Clicker),
-        v if v == VK_F7.0 as u32 => (2u8, Hotkey::Record),
-        v if v == VK_F8.0 as u32 => (4u8, Hotkey::Play),
-        _ => return,
-    };
-    if is_down {
-        let prev = STATE.keys_down.fetch_or(bit, Ordering::SeqCst);
-        if prev & bit == 0 {
-            emit(HookEvent::Hotkey(hotkey));
-        }
-    } else if is_up {
-        STATE.keys_down.fetch_and(!bit, Ordering::SeqCst);
+    if vk == keys::VK_ESCAPE && STATE.pick.lock().unwrap().take().is_some() {
+        emit(HookEvent::PickCancelled);
+        return false;
     }
+
+    let combo = Hotkey {
+        vk,
+        ctrl: held(VK_CONTROL),
+        shift: held(VK_SHIFT),
+        alt: held(VK_MENU),
+    };
+
+    if STATE.capturing_key.swap(false, Ordering::SeqCst) {
+        STATE.swallow_key_up.store(vk, Ordering::SeqCst);
+        let captured = (vk != keys::VK_ESCAPE).then_some(combo);
+        emit(HookEvent::KeyCaptured(captured));
+        return true;
+    }
+
+    let action = STATE.hotkeys.lock().unwrap().action_for(combo);
+    if let Some(action) = action {
+        STATE.swallow_key_up.store(vk, Ordering::SeqCst);
+        emit(HookEvent::Hotkey(action));
+        return true;
+    }
+    false
 }

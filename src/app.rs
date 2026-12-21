@@ -1,14 +1,16 @@
 //! The window: Clicker, Recorder and Settings tabs.
 
-use crate::clicker::{self, Interval, Target};
-use crate::hooks::{self, HookEvent, Hotkey, PickPurpose};
+use crate::clicker::{self, ClickKind, Interval, Target};
+use crate::hooks::{self, HookEvent, PickPurpose};
 use crate::input::MouseButton;
+use crate::keys::{self, Action as KeyAction, Hotkeys};
 use crate::recording::{self, Recording, Repeat};
 use crate::settings::{self, Settings};
 use crate::theme::{self as t, BigLook, Icon};
+use crate::tray::{self, TrayCommand};
 use crate::updater::{self, UpdateState};
 use crate::worker::Job;
-use egui::{Align, Frame, Layout, Margin, RichText, Ui, vec2};
+use egui::{Align, Frame, Layout, Margin, RichText, Ui, ViewportCommand, vec2};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +38,12 @@ pub struct VibeApp {
     status: String,
     update: Arc<Mutex<UpdateState>>,
     last_check: Option<Instant>,
+    /// Which hotkey is waiting for a key press in Settings.
+    rebinding: Option<KeyAction>,
+    /// Hotkeys last sent to the hook thread.
+    active_hotkeys: Hotkeys,
+    /// The window is hidden to the tray.
+    hidden: bool,
     ctx: egui::Context,
 }
 
@@ -57,7 +65,11 @@ impl VibeApp {
             updater::spawn_check(update.clone(), cc.egui_ctx.clone());
             last_check = Some(Instant::now());
         }
+        hooks::set_hotkeys(settings.hotkeys);
         Self {
+            active_hotkeys: settings.hotkeys,
+            rebinding: None,
+            hidden: false,
             saved_settings: settings.clone(),
             settings,
             changed_at: None,
@@ -160,9 +172,20 @@ impl VibeApp {
     fn handle_hook_events(&mut self) {
         while let Ok(ev) = self.hook_rx.try_recv() {
             match ev {
-                HookEvent::Hotkey(Hotkey::Clicker) => self.toggle_clicker(),
-                HookEvent::Hotkey(Hotkey::Record) => self.toggle_recording(false),
-                HookEvent::Hotkey(Hotkey::Play) => self.toggle_playback(),
+                HookEvent::Hotkey(KeyAction::Clicker) => self.toggle_clicker(),
+                HookEvent::Hotkey(KeyAction::Record) => self.toggle_recording(false),
+                HookEvent::Hotkey(KeyAction::Play) => self.toggle_playback(),
+                HookEvent::KeyCaptured(key) => self.finish_rebind(key),
+                HookEvent::Tray(cmd) => match cmd {
+                    TrayCommand::Show => self.show_window(),
+                    TrayCommand::ToggleClicker => self.toggle_clicker(),
+                    TrayCommand::ToggleRecord => self.toggle_recording(false),
+                    TrayCommand::TogglePlay => self.toggle_playback(),
+                    TrayCommand::Quit => {
+                        self.show_window();
+                        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                },
                 HookEvent::PickCancelled => {
                     self.picking = None;
                     self.status = "Pick cancelled".into();
@@ -201,6 +224,171 @@ impl VibeApp {
             PickPurpose::AreaCorner2 => "Now click the opposite corner… (Esc to cancel)",
         }
         .into();
+    }
+
+    fn key_label(&self, a: KeyAction) -> String {
+        self.settings.hotkeys.get(a).label()
+    }
+
+    fn begin_rebind(&mut self, a: KeyAction) {
+        self.rebinding = Some(a);
+        hooks::capture_next_key(true);
+        self.status = format!("Press the new key for \"{}\"… (Esc cancels)", a.describe());
+    }
+
+    fn finish_rebind(&mut self, key: Option<keys::Hotkey>) {
+        let Some(action) = self.rebinding.take() else {
+            return;
+        };
+        let Some(key) = key else {
+            self.status = "Hotkey unchanged".into();
+            return;
+        };
+        let keys = &mut self.settings.hotkeys;
+        // Already used by another action? Swap the two.
+        if let Some(other) = keys.action_for(key).filter(|o| *o != action) {
+            let old = keys.get(action);
+            keys.set(other, old);
+            self.status = format!(
+                "{} is now \"{}\"; \"{}\" moved to {}",
+                key.label(),
+                action.describe(),
+                other.describe(),
+                old.label()
+            );
+        } else {
+            self.status = format!("{} is now \"{}\"", key.label(), action.describe());
+        }
+        keys.set(action, key);
+    }
+
+    fn show_window(&mut self) {
+        self.hidden = false;
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// (dot color, short state) when something is running.
+    fn activity(&self) -> Option<(egui::Color32, String)> {
+        if let Some(since) = self.recording_since {
+            let secs = since.elapsed().as_secs();
+            return Some((
+                t::DANGER,
+                format!("Recording {:02}:{:02}", secs / 60, secs % 60),
+            ));
+        }
+        if let Some(job) = self.clicker.as_ref().filter(|j| j.is_running()) {
+            return Some(if self.settings.clicker.kind == ClickKind::Hold {
+                (t::ACCENT, format!("Holding · {} s", job.count()))
+            } else {
+                (t::ACCENT, format!("Clicking · {} clicks", job.count()))
+            });
+        }
+        if let Some(job) = self.player.as_ref().filter(|j| j.is_running()) {
+            return Some((t::ACCENT, format!("Playing · {} repeats done", job.count())));
+        }
+        None
+    }
+
+    /// Keep the tray tooltip and menu labels in step with the app.
+    fn update_tray(&self) {
+        let tip = match self.activity() {
+            Some((_, s)) => format!("VibeClicker — {s}"),
+            None => "VibeClicker".into(),
+        };
+        tray::set_tooltip(&tip);
+        let clicking = self.clicker_running();
+        let what = if self.settings.clicker.kind == ClickKind::Hold {
+            "holding"
+        } else {
+            "clicking"
+        };
+        tray::set_menu_labels([
+            format!(
+                "{} {what}\t{}",
+                if clicking { "Stop" } else { "Start" },
+                self.key_label(KeyAction::Clicker)
+            ),
+            format!(
+                "{}\t{}",
+                if self.recording_since.is_some() {
+                    "Stop recording"
+                } else {
+                    "Record"
+                },
+                self.key_label(KeyAction::Record)
+            ),
+            format!(
+                "{}\t{}",
+                if self.player_running() {
+                    "Stop playback"
+                } else {
+                    "Play recording"
+                },
+                self.key_label(KeyAction::Play)
+            ),
+        ]);
+    }
+
+    /// The small always-on-top status badge.
+    fn overlay(&self, ctx: &egui::Context) {
+        let Some((dot, text)) = self.activity() else {
+            return;
+        };
+        let stop_key = if self.recording_since.is_some() {
+            self.key_label(KeyAction::Record)
+        } else if self.player_running() {
+            self.key_label(KeyAction::Play)
+        } else {
+            self.key_label(KeyAction::Clicker)
+        };
+        let size = vec2(300.0, 40.0);
+        let monitor_w = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map_or(1280.0, |m| m.x);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("VibeClicker status")
+            .with_inner_size(size)
+            .with_position([(monitor_w - size.x) / 2.0, 14.0])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(false)
+            .with_mouse_passthrough(true);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("status-overlay"),
+            builder,
+            |ui, _class| {
+                let rect = ui.max_rect();
+                let p = ui.painter();
+                p.rect_filled(rect, 20, t::CARD);
+                p.rect_stroke(
+                    rect.shrink(0.5),
+                    20,
+                    egui::Stroke::new(1.0, t::RAISED_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                p.circle_filled(rect.left_center() + vec2(20.0, 0.0), 5.0, dot);
+                p.text(
+                    rect.left_center() + vec2(34.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    &text,
+                    t::semibold(13.0),
+                    t::TEXT_STRONG,
+                );
+                p.text(
+                    rect.right_center() - vec2(16.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{stop_key} stops"),
+                    t::mono(11.5),
+                    t::MUTED,
+                );
+            },
+        );
     }
 
     fn cancel_pick(&mut self) {
@@ -338,6 +526,14 @@ impl VibeApp {
     }
 
     fn footer(&mut self, ui: &mut Ui) {
+        let k_click = self.key_label(KeyAction::Clicker);
+        let k_record = self.key_label(KeyAction::Record);
+        let k_play = self.key_label(KeyAction::Play);
+        let start_label = if self.settings.clicker.kind == ClickKind::Hold {
+            "Start holding"
+        } else {
+            "Start clicking"
+        };
         match self.tab {
             Tab::Clicker => {
                 let running = self.clicker_running();
@@ -347,7 +543,7 @@ impl VibeApp {
                         BigLook::Danger,
                         Some(Icon::Stop),
                         "Stop",
-                        Some("F6"),
+                        Some(&k_click),
                         52.0,
                     )
                 } else {
@@ -355,8 +551,8 @@ impl VibeApp {
                         ui,
                         BigLook::Primary,
                         Some(Icon::Play),
-                        "Start clicking",
-                        Some("F6"),
+                        start_label,
+                        Some(&k_click),
                         52.0,
                     )
                 };
@@ -373,7 +569,7 @@ impl VibeApp {
                         BigLook::Danger,
                         Some(Icon::Stop),
                         "Stop",
-                        Some("F8"),
+                        Some(&k_play),
                         52.0,
                     )
                 } else {
@@ -383,7 +579,7 @@ impl VibeApp {
                     } else {
                         BigLook::Primary
                     };
-                    t::big_button(ui, look, Some(Icon::Play), "Play", Some("F8"), 52.0)
+                    t::big_button(ui, look, Some(Icon::Play), "Play", Some(&k_play), 52.0)
                 };
                 if clicked {
                     self.toggle_playback();
@@ -392,22 +588,28 @@ impl VibeApp {
             }
             Tab::Settings => {}
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&self.status)
-                        .font(t::regular(12.0))
-                        .color(t::MUTED),
+        // Key chips on the right first, then the status fills (and truncates in) what is left.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            for (word, key) in [
+                ("play", &k_play),
+                ("record", &k_record),
+                ("click", &k_click),
+            ] {
+                ui.label(RichText::new(word).font(t::regular(12.0)).color(t::MUTED));
+                t::kbd(ui, key);
+                ui.add_space(4.0);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&self.status)
+                            .font(t::regular(12.0))
+                            .color(t::MUTED),
+                    )
+                    .truncate(),
                 )
-                .truncate(),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                for (word, key) in [("play", "F8"), ("record", "F7"), ("click", "F6")] {
-                    ui.label(RichText::new(word).font(t::regular(12.0)).color(t::MUTED));
-                    t::kbd(ui, key);
-                    ui.add_space(4.0);
-                }
+                .on_hover_text(&self.status);
             });
         });
     }
@@ -438,8 +640,12 @@ impl VibeApp {
                     );
                     t::segmented(
                         ui,
-                        &mut c.double_click,
-                        &[(false, "Single"), (true, "Double")],
+                        &mut c.kind,
+                        &[
+                            (ClickKind::Single, "Single"),
+                            (ClickKind::Double, "Double"),
+                            (ClickKind::Hold, "Hold"),
+                        ],
                         Some(half),
                     );
                 });
@@ -450,31 +656,39 @@ impl VibeApp {
                 Interval::Random => (c.random_min_ms + c.random_max_ms) as f64 / 2.0,
             }
             .max(1.0);
-            let rate = RichText::new(format!("≈ {:.1} clicks / sec", 1000.0 / avg_ms))
-                .font(t::regular(12.0))
-                .color(t::MUTED);
-            t::card(ui, &t::CARD_PLAIN, Some("Speed"), Some(rate), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    t::segmented(
-                        ui,
-                        &mut c.interval,
-                        &[(Interval::Fixed, "Fixed"), (Interval::Random, "Random")],
-                        Some(150.0),
-                    );
-                    match c.interval {
-                        Interval::Fixed => {
-                            let w = ui.available_width();
-                            t::number_field(ui, &mut c.fixed_ms, 1..=3_600_000, "ms", w);
+            let hold = c.kind == ClickKind::Hold;
+            let rate = if hold {
+                "Not used when holding".to_owned()
+            } else {
+                format!("≈ {:.1} clicks / sec", 1000.0 / avg_ms)
+            };
+            let rate = RichText::new(rate).font(t::regular(12.0)).color(t::MUTED);
+            ui.add_enabled_ui(!hold, |ui| {
+                t::card(ui, &t::CARD_PLAIN, Some("Speed"), Some(rate), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        t::segmented(
+                            ui,
+                            &mut c.interval,
+                            &[(Interval::Fixed, "Fixed"), (Interval::Random, "Random")],
+                            Some(150.0),
+                        );
+                        match c.interval {
+                            Interval::Fixed => {
+                                let w = ui.available_width();
+                                t::number_field(ui, &mut c.fixed_ms, 1..=3_600_000, "ms", w);
+                            }
+                            Interval::Random => {
+                                let w = (ui.available_width() - 40.0) / 2.0;
+                                t::number_field(ui, &mut c.random_min_ms, 1..=3_600_000, "ms", w);
+                                ui.label(
+                                    RichText::new("to").font(t::regular(12.0)).color(t::FAINT),
+                                );
+                                t::number_field(ui, &mut c.random_max_ms, 1..=3_600_000, "ms", w);
+                            }
                         }
-                        Interval::Random => {
-                            let w = (ui.available_width() - 40.0) / 2.0;
-                            t::number_field(ui, &mut c.random_min_ms, 1..=3_600_000, "ms", w);
-                            ui.label(RichText::new("to").font(t::regular(12.0)).color(t::FAINT));
-                            t::number_field(ui, &mut c.random_max_ms, 1..=3_600_000, "ms", w);
-                        }
-                    }
-                });
+                    });
+                })
             });
 
             t::card(ui, &t::CARD_PLAIN, Some("Where"), None, |ui| {
@@ -527,24 +741,71 @@ impl VibeApp {
                 }
             });
 
+            let humanize_note = RichText::new("Makes clicks look less robotic")
+                .font(t::regular(12.0))
+                .color(t::MUTED);
+            t::card(
+                ui,
+                &t::CARD_PLAIN,
+                Some("Humanize"),
+                Some(humanize_note),
+                |ui| {
+                    ui.add_enabled_ui(!hold, |ui| {
+                        t::switch_row(ui, &mut c.hold_random, "Vary how long each click is held");
+                        ui.add_enabled_ui(c.hold_random, |ui| {
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 40.0) / 2.0;
+                                t::number_field(ui, &mut c.hold_min_ms, 1..=2_000, "ms", w);
+                                ui.label(
+                                    RichText::new("to").font(t::regular(12.0)).color(t::FAINT),
+                                );
+                                t::number_field(ui, &mut c.hold_max_ms, 1..=2_000, "ms", w);
+                            });
+                        });
+                    });
+                    ui.add_enabled_ui(c.target == Target::Point, |ui| {
+                        t::switch_row(
+                            ui,
+                            &mut c.jitter_enabled,
+                            "Vary the spot slightly (fixed spot)",
+                        );
+                        ui.add_enabled_ui(c.jitter_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                let w = ui.available_width();
+                                t::number_field(
+                                    ui,
+                                    &mut c.jitter_px,
+                                    1..=200,
+                                    "px around the spot",
+                                    w,
+                                );
+                            });
+                        });
+                    });
+                },
+            );
+
             let count = self.clicker.as_ref().map(|j| {
-                RichText::new(format!("{} clicks", j.count()))
+                let unit = if hold { "s held" } else { "clicks" };
+                RichText::new(format!("{} {unit}", j.count()))
                     .font(t::mono(12.0))
                     .color(t::ACCENT)
             });
             t::card(ui, &t::CARD_PLAIN, Some("Run"), count, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let w = ui.available_width() - 100.0;
-                    t::segmented(
-                        ui,
-                        &mut c.limit_enabled,
-                        &[(false, "Until stopped"), (true, "Click limit")],
-                        Some(w),
-                    );
-                    ui.add_enabled_ui(c.limit_enabled, |ui| {
-                        t::number_field(ui, &mut c.limit, 1..=10_000_000, "", 90.0);
-                    });
+                ui.add_enabled_ui(!hold, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let w = ui.available_width() - 100.0;
+                        t::segmented(
+                            ui,
+                            &mut c.limit_enabled,
+                            &[(false, "Until stopped"), (true, "Click limit")],
+                            Some(w),
+                        );
+                        ui.add_enabled_ui(c.limit_enabled, |ui| {
+                            t::number_field(ui, &mut c.limit, 1..=10_000_000, "", 90.0);
+                        });
+                    })
                 });
                 ui.add_enabled_ui(c.target != Target::Cursor, |ui| {
                     t::switch_row(ui, &mut c.stop_on_mouse_move, "Stop if I move the mouse");
@@ -576,6 +837,7 @@ impl VibeApp {
 
     fn recorder_tab(&mut self, ui: &mut Ui) {
         let playing = self.player_running();
+        let k_record = self.key_label(KeyAction::Record);
         let source = RichText::new("Mouse moves, clicks, drags, scroll")
             .font(t::regular(12.0))
             .color(t::MUTED);
@@ -603,7 +865,7 @@ impl VibeApp {
                     BigLook::DangerOutline,
                     Some(Icon::Stop),
                     "Stop recording",
-                    Some("F7"),
+                    Some(&k_record),
                     44.0,
                 ) {
                     self.toggle_recording(true);
@@ -622,7 +884,14 @@ impl VibeApp {
                     } else {
                         BigLook::DangerOutline
                     };
-                    if t::big_button(ui, look, Some(Icon::Record), "Record", Some("F7"), 44.0) {
+                    if t::big_button(
+                        ui,
+                        look,
+                        Some(Icon::Record),
+                        "Record",
+                        Some(&k_record),
+                        44.0,
+                    ) {
                         self.toggle_recording(true);
                     }
                 });
@@ -850,27 +1119,81 @@ impl VibeApp {
             });
         });
 
-        t::card(ui, &t::CARD_PLAIN, Some("Hotkeys"), None, |ui| {
-            ui.spacing_mut().interact_size.y = 24.0;
-            for (what, key) in [
-                ("Start / stop the clicker", "F6"),
-                ("Start / stop recording", "F7"),
-                ("Play / stop the recording", "F8"),
-                ("Cancel picking a spot", "Esc"),
-            ] {
+        let reset_note = RichText::new("Click a key to change it")
+            .font(t::regular(12.0))
+            .color(t::MUTED);
+        t::card(
+            ui,
+            &t::CARD_PLAIN,
+            Some("Hotkeys"),
+            Some(reset_note),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 28.0;
+                for action in KeyAction::ALL {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(action.describe())
+                                .font(t::regular(13.5))
+                                .color(t::TEXT_SOFT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let waiting = self.rebinding == Some(action);
+                            let label = if waiting {
+                                "Press a key…".to_owned()
+                            } else {
+                                self.key_label(action)
+                            };
+                            if t::key_button(ui, &label, waiting).clicked() {
+                                if waiting {
+                                    self.rebinding = None;
+                                    hooks::capture_next_key(false);
+                                    self.status = "Hotkey unchanged".into();
+                                } else {
+                                    self.begin_rebind(action);
+                                }
+                            }
+                        });
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(what)
+                        RichText::new("Cancel picking a spot")
                             .font(t::regular(13.5))
                             .color(t::TEXT_SOFT),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| t::kbd(ui, key));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| t::kbd(ui, "Esc"));
                 });
-            }
-            ui.label(
-                RichText::new("Work even when another window is focused.")
-                    .font(t::regular(12.0))
-                    .color(t::MUTED),
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Work even when another window is focused.")
+                            .font(t::regular(12.0))
+                            .color(t::MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_default = self.settings.hotkeys == Hotkeys::default();
+                        if ui
+                            .add_enabled_ui(!is_default, |ui| t::ghost_button(ui, "Reset"))
+                            .inner
+                            .clicked()
+                        {
+                            self.settings.hotkeys = Hotkeys::default();
+                            self.status = "Hotkeys reset to F6 / F7 / F8".into();
+                        }
+                    });
+                });
+            },
+        );
+
+        t::card(ui, &t::CARD_PLAIN, Some("Window"), None, |ui| {
+            t::switch_row(
+                ui,
+                &mut self.settings.minimize_to_tray,
+                "Minimize to the tray (notification area)",
+            );
+            t::switch_row(
+                ui,
+                &mut self.settings.show_overlay,
+                "Show a status badge while running in the background",
             );
         });
 
@@ -950,12 +1273,49 @@ impl eframe::App for VibeApp {
         self.handle_hook_events();
         self.reap_jobs();
         self.autosave_settings();
-        if self.recording_since.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        if self.settings.hotkeys != self.active_hotkeys {
+            self.active_hotkeys = self.settings.hotkeys;
+            hooks::set_hotkeys(self.active_hotkeys);
+        }
+        self.update_tray();
+
+        let (minimized, focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused.unwrap_or(true),
+            )
+        });
+        if self.settings.minimize_to_tray && minimized && !self.hidden {
+            self.hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.status = "Running in the tray".into();
+        }
+
+        let busy = self.activity().is_some();
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(if self.hidden || minimized {
+                250
+            } else {
+                100
+            }));
+        }
+        // Keep `ui` (and so the overlay) running while the window is hidden.
+        if busy && self.settings.show_overlay && (self.hidden || minimized || !focused) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let (minimized, focused) = ctx.input(|i| {
+            (
+                i.viewport().minimized.unwrap_or(false),
+                i.viewport().focused.unwrap_or(true),
+            )
+        });
+        if self.settings.show_overlay && (self.hidden || minimized || !focused) {
+            self.overlay(&ctx);
+        }
         let pad = |top: i8, bottom: i8| Margin {
             left: 20,
             right: 20,
@@ -991,5 +1351,6 @@ impl eframe::App for VibeApp {
             self.toggle_recording(false);
         }
         self.settings.save();
+        tray::remove();
     }
 }

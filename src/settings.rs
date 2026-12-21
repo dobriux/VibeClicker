@@ -1,6 +1,7 @@
 //! Settings and the last recording, kept in %APPDATA%\VibeClicker.
 
 use crate::clicker::ClickerConfig;
+use crate::keys::Hotkeys;
 use crate::recording::PlaybackConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -11,6 +12,11 @@ pub struct Settings {
     pub clicker: ClickerConfig,
     pub playback: PlaybackConfig,
     pub check_updates_on_start: bool,
+    pub hotkeys: Hotkeys,
+    /// Minimizing the window hides it to the tray icon.
+    pub minimize_to_tray: bool,
+    /// Small always-on-top badge while clicking, recording or playing.
+    pub show_overlay: bool,
 }
 
 impl Default for Settings {
@@ -19,6 +25,9 @@ impl Default for Settings {
             clicker: ClickerConfig::default(),
             playback: PlaybackConfig::default(),
             check_updates_on_start: true,
+            hotkeys: Hotkeys::default(),
+            minimize_to_tray: true,
+            show_overlay: true,
         }
     }
 }

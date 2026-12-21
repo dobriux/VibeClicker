@@ -572,3 +572,20 @@ pub fn status_dot(ui: &mut Ui, color: Color32, text: &str, text_color: Color32, 
     }
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
+
+/// A key cap you can click (hotkey rebinding). `waiting` highlights it.
+pub fn key_button(ui: &mut Ui, label: &str, waiting: bool) -> Response {
+    let (fill, stroke, color) = if waiting {
+        (ACCENT_TINT, ACCENT, ACCENT_TINT_TEXT)
+    } else {
+        (RAISED, RAISED_BORDER, TEXT_STRONG)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).font(mono(12.0)).color(color))
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(6)
+            .min_size(vec2(56.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}

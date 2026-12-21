@@ -5,9 +5,11 @@ mod app;
 mod clicker;
 mod hooks;
 mod input;
+mod keys;
 mod recording;
 mod settings;
 mod theme;
+mod tray;
 mod updater;
 mod worker;
 

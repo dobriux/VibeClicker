@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClickKind {
+    #[default]
+    Single,
+    Double,
+    /// Press the button and keep it down until stopped.
+    Hold,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interval {
     Fixed,
@@ -53,7 +62,7 @@ impl Rect {
 #[serde(default)]
 pub struct ClickerConfig {
     pub button: MouseButton,
-    pub double_click: bool,
+    pub kind: ClickKind,
     pub interval: Interval,
     pub fixed_ms: u64,
     pub random_min_ms: u64,
@@ -65,13 +74,20 @@ pub struct ClickerConfig {
     pub limit_enabled: bool,
     pub limit: u64,
     pub stop_on_mouse_move: bool,
+    /// Humanize: land each click at a random spot within `jitter_px` of the fixed spot.
+    pub jitter_enabled: bool,
+    pub jitter_px: u32,
+    /// Humanize: hold the button down for a random time instead of an instant tap.
+    pub hold_random: bool,
+    pub hold_min_ms: u64,
+    pub hold_max_ms: u64,
 }
 
 impl Default for ClickerConfig {
     fn default() -> Self {
         Self {
             button: MouseButton::Left,
-            double_click: false,
+            kind: ClickKind::Single,
             interval: Interval::Fixed,
             fixed_ms: 100,
             random_min_ms: 80,
@@ -87,6 +103,11 @@ impl Default for ClickerConfig {
             limit_enabled: false,
             limit: 100,
             stop_on_mouse_move: true,
+            jitter_enabled: false,
+            jitter_px: 4,
+            hold_random: false,
+            hold_min_ms: 40,
+            hold_max_ms: 90,
         }
     }
 }
@@ -109,16 +130,93 @@ impl ClickerConfig {
     fn next_target(&self) -> Option<(i32, i32)> {
         match self.target {
             Target::Cursor => None,
+            Target::Point if self.jitter_enabled => Some(jitter(self.point, self.jitter_px)),
             Target::Point => Some(self.point),
             Target::Area => Some(self.area.random_point()),
         }
+    }
+
+    /// How long to keep the button down for one click.
+    pub fn hold_time(&self) -> Duration {
+        if !self.hold_random {
+            return Duration::ZERO;
+        }
+        let (a, b) = (
+            self.hold_min_ms.min(self.hold_max_ms),
+            self.hold_min_ms.max(self.hold_max_ms),
+        );
+        Duration::from_millis(rand::random_range(a..=b))
+    }
+}
+
+/// A random point within `radius` px of `p`, evenly spread over the disc.
+pub fn jitter(p: (i32, i32), radius: u32) -> (i32, i32) {
+    if radius == 0 {
+        return p;
+    }
+    let r = radius as f64 * rand::random_range(0.0f64..=1.0).sqrt();
+    let a = rand::random_range(0.0..std::f64::consts::TAU);
+    (
+        p.0 + (r * a.cos()).round() as i32,
+        p.1 + (r * a.sin()).round() as i32,
+    )
+}
+
+/// Press and release, holding for `hold`.
+fn press(button: input::MouseButton, hold: Duration) {
+    input::button(button, true);
+    if !hold.is_zero() {
+        std::thread::sleep(hold);
+    }
+    input::button(button, false);
+}
+
+fn click_once(cfg: &ClickerConfig) {
+    press(cfg.button, cfg.hold_time());
+    if cfg.kind == ClickKind::Double {
+        if cfg.hold_random {
+            // A human double-click has a short, uneven gap.
+            std::thread::sleep(Duration::from_millis(rand::random_range(45..=110)));
+        }
+        press(cfg.button, cfg.hold_time());
     }
 }
 
 const MOVE_TOLERANCE_PX: f64 = 8.0;
 
+/// Hold mode: press once and keep the button down until stopped.
+fn run_hold(cfg: &ClickerConfig, progress: &Progress) {
+    let placed_at = cfg.next_target().inspect(|&(x, y)| input::move_to(x, y));
+    input::button(cfg.button, true);
+    let start = Instant::now();
+    let msg = loop {
+        if !sleep_until(Instant::now() + Duration::from_millis(50), &progress.stop) {
+            break "Released.".to_owned();
+        }
+        if cfg.stop_on_mouse_move
+            && let Some(p) = placed_at
+            && input::distance(input::cursor_pos(), p) > MOVE_TOLERANCE_PX
+        {
+            break "Released: you moved the mouse.".to_owned();
+        }
+        progress
+            .count
+            .store(start.elapsed().as_secs(), Ordering::Relaxed);
+        progress.repaint();
+    };
+    input::button(cfg.button, false);
+    progress.finish(&format!(
+        "{msg} Held for {:.1} s.",
+        start.elapsed().as_secs_f64()
+    ));
+}
+
 /// Runs on a worker thread until done or `progress.stop` is set.
 pub fn run(cfg: &ClickerConfig, progress: &Progress) {
+    if cfg.kind == ClickKind::Hold {
+        run_hold(cfg, progress);
+        return;
+    }
     let mut placed_at: Option<(i32, i32)> = None;
     let mut next_click = Instant::now();
     let mut done: u64 = 0;
@@ -146,7 +244,7 @@ pub fn run(cfg: &ClickerConfig, progress: &Progress) {
             input::move_to(x, y);
             placed_at = Some((x, y));
         }
-        input::click(cfg.button, cfg.double_click);
+        click_once(cfg);
         done += 1;
         progress.count.store(done, Ordering::Relaxed);
         progress.repaint();
@@ -172,6 +270,28 @@ mod tests {
         for _ in 0..1000 {
             let d = cfg.next_delay().as_millis();
             assert!((80..=150).contains(&d), "{d}");
+        }
+    }
+
+    #[test]
+    fn jitter_stays_within_radius() {
+        for _ in 0..2000 {
+            let p = jitter((100, 200), 5);
+            assert!(input::distance(p, (100, 200)) <= 5.0 + 0.75, "{p:?}");
+        }
+        assert_eq!(jitter((7, 8), 0), (7, 8));
+    }
+
+    #[test]
+    fn hold_time_in_range_or_zero() {
+        let mut cfg = ClickerConfig::default();
+        assert_eq!(cfg.hold_time(), Duration::ZERO);
+        cfg.hold_random = true;
+        cfg.hold_min_ms = 90;
+        cfg.hold_max_ms = 40;
+        for _ in 0..500 {
+            let ms = cfg.hold_time().as_millis();
+            assert!((40..=90).contains(&ms), "{ms}");
         }
     }
 
